@@ -108,6 +108,45 @@ Limitation: stock `AudioCodec::Start()` clamps a persisted volume of 0 to 10 at
 boot, so a mute state is not preserved across reboot (use the slider value,
 e.g. 1–100, or mute again after boot).
 
+## Startup update check and SD event log
+
+The startup request to `https://api.tenclass.net/xiaozhi/ota/` is kept: it
+supplies the MQTT/WebSocket configuration, server time and activation state in
+addition to the `firmware` section. Automatic firmware installation is disabled
+in `Application::CheckNewVersion()`: when the server advertises a newer version
+(or `force: 1`), the firmware is **not** downloaded and no OTA partition is
+touched; only a warning is logged
+(`New firmware available: <ver> (current <cur>); automatic upgrade disabled,
+download skipped`). Firmware is installed manually via USB. The explicit MCP
+tool `self.upgrade_firmware` (manual URL, user-requested) is left unchanged.
+
+Important events are appended to `/sdcard/xiaozhi_events.log` when the SD card
+is mounted at startup and has at least `EVENT_LOG_MIN_FREE_BYTES` (128 KiB)
+free. Each line is timestamped (server local time, or `t+<seconds>` before
+server time is known), for example:
+
+```
+2026-12-21 13:29:36 System started: firmware 2.6.0, reset USB peripheral
+2026-12-21 13:29:41 New firmware available: 2.6.99-test (current 2.6.0, auto-upgrade disabled) [key:firmware:2.6.99-test]
+```
+
+Events with a non-empty key are written at most once: the board scans the log
+for the `[key:<key>]` marker and skips duplicates. The "new firmware available"
+event is keyed by firmware version (`firmware:<version>`), so the same version
+is recorded once across boots, while a later version adds one new line. When
+the log reaches `EVENT_LOG_MAX_BYTES` (64 KiB) it is rotated to
+`/sdcard/xiaozhi_events.old.log`. `Board::LogEvent(key, message)` is the generic
+hook; boards without storage use the no-op default.
+
+Verified on hardware with a temporary test build: a simulated server version
+`2.6.99-test` produced the warning and event line with no
+`Starting firmware upgrade` / download logs; rebooting showed
+`Event log: 'firmware:2.6.99-test' already recorded` and the file still had
+exactly one line for that version; keyed dedupe was also confirmed with a
+duplicate test key; a card without enough free space or absent card is skipped
+safely. The test entries were removed from the card by a temporary cleanup
+build, and the final stock build was re-flashed and verified stable.
+
 ## Known limitations (Stage 1/2)
 
 - Wi-Fi provisioning uses the stock hotspot portal: with no saved network the

@@ -89,6 +89,12 @@ public:
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;
     virtual std::string GetBoardJson() = 0;
     virtual std::string GetDeviceStatusJson() = 0;
+    // Optional persistent event log (boards without storage ignore it).
+    // A non-empty key identifies an event that must be recorded at most once.
+    virtual void LogEvent(const std::string& key, const std::string& message) {
+        (void)key;
+        (void)message;
+    }
 };
 
 #define DECLARE_BOARD(BOARD_CLASS_NAME) \

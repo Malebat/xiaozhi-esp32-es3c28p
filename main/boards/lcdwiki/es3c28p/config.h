@@ -61,6 +61,13 @@
 // Background presence check / auto-remount interval
 #define SDCARD_REMOUNT_INTERVAL_MS 5000
 
+// Important-event log kept in the root of the SD card. One line per event;
+// events with the same non-empty key are written only once.
+#define EVENT_LOG_PATH SDCARD_MOUNT_POINT "/xiaozhi_events.log"
+#define EVENT_LOG_OLD_PATH SDCARD_MOUNT_POINT "/xiaozhi_events.old.log"
+#define EVENT_LOG_MAX_BYTES (64 * 1024)
+#define EVENT_LOG_MIN_FREE_BYTES (128 * 1024)
+
 // Battery ADC: IO9 (ADC1_CH8), 200k/200k divider => multiplier 2.0
 #define BATTERY_ADC_CHANNEL ADC_CHANNEL_8
 #define BATTERY_ADC_UNIT ADC_UNIT_1

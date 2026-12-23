@@ -13,6 +13,7 @@
 #include <driver/i2c_master.h>
 #include <driver/spi_common.h>
 #include <driver/temperature_sensor.h>
+#include <esp_app_desc.h>
 #include <esp_lcd_ili9341.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -20,9 +21,17 @@
 #include <esp_lcd_touch_ft5x06.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <esp_timer.h>
+#include <esp_vfs_fat.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <wifi_station.h>
+
+#include <cstdio>
+#include <cstring>
+#include <ctime>
 
 #define TAG "Es3c28pBoard"
 
@@ -269,6 +278,14 @@ public:
         InitializeTouch();
         InitializeTemperatureSensor();
         InitializeSdCard();
+
+        char boot_message[128];
+        const esp_app_desc_t* app_desc = esp_app_get_description();
+        snprintf(boot_message, sizeof(boot_message), "System started: firmware %s, reset %s",
+                 app_desc != nullptr ? app_desc->version : "unknown",
+                 Board::ResetReasonName(esp_reset_reason()));
+        LogEvent("", boot_message);
+
         InitializeButtons();
         GetBacklight()->RestoreBrightness();
     }
@@ -305,6 +322,85 @@ public:
             return false;
         }
         return temperature_sensor_get_celsius(temp_sensor_, &esp32temp) == ESP_OK;
+    }
+
+    void LogEvent(const std::string& key, const std::string& message) override {
+        if (!sd_card_.IsMounted()) {
+            return;
+        }
+
+        uint64_t total_bytes = 0;
+        uint64_t free_bytes = 0;
+        if (esp_vfs_fat_info(SDCARD_MOUNT_POINT, &total_bytes, &free_bytes) != ESP_OK) {
+            ESP_LOGW(TAG, "Event log: cannot read free space on SD card");
+            return;
+        }
+        if (free_bytes < EVENT_LOG_MIN_FREE_BYTES) {
+            ESP_LOGW(TAG, "Event log skipped: only %llu bytes free on SD card",
+                     static_cast<unsigned long long>(free_bytes));
+            return;
+        }
+
+        // Deduplicate keyed events by scanning the existing log for their marker.
+        char marker[160] = {};
+        if (!key.empty()) {
+            snprintf(marker, sizeof(marker), "[key:%s]", key.c_str());
+            FILE* existing = fopen(EVENT_LOG_PATH, "r");
+            if (existing != nullptr) {
+                char line[256];
+                bool found = false;
+                while (fgets(line, sizeof(line), existing) != nullptr) {
+                    if (strstr(line, marker) != nullptr) {
+                        found = true;
+                        break;
+                    }
+                }
+                fclose(existing);
+                if (found) {
+                    ESP_LOGI(TAG, "Event log: '%s' already recorded", key.c_str());
+                    return;
+                }
+            }
+        }
+
+        // Keep the log bounded: rotate the current file once before it exceeds
+        // EVENT_LOG_MAX_BYTES, so old events remain available as .old.log.
+        struct stat st = {};
+        if (stat(EVENT_LOG_PATH, &st) == 0 &&
+            static_cast<uint64_t>(st.st_size) >= EVENT_LOG_MAX_BYTES) {
+            remove(EVENT_LOG_OLD_PATH);
+            if (rename(EVENT_LOG_PATH, EVENT_LOG_OLD_PATH) != 0) {
+                ESP_LOGW(TAG, "Event log: failed to rotate %s", EVENT_LOG_PATH);
+            }
+        }
+
+        FILE* file = fopen(EVENT_LOG_PATH, "a");
+        if (file == nullptr) {
+            ESP_LOGW(TAG, "Event log: failed to open %s", EVENT_LOG_PATH);
+            return;
+        }
+
+        char timestamp[32];
+        time_t now = time(nullptr);
+        struct tm local_time = {};
+        localtime_r(&now, &local_time);
+        if (local_time.tm_year + 1900 >= 2024) {
+            strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &local_time);
+        } else {
+            // Server time is not set yet (early boot): record uptime instead.
+            snprintf(timestamp, sizeof(timestamp), "t+%llds",
+                     static_cast<long long>(esp_timer_get_time() / 1000000));
+        }
+
+        if (marker[0] != '\0') {
+            fprintf(file, "%s %s %s\n", timestamp, message.c_str(), marker);
+        } else {
+            fprintf(file, "%s %s\n", timestamp, message.c_str());
+        }
+        fflush(file);
+        fclose(file);
+
+        ESP_LOGI(TAG, "Event log: %s", message.c_str());
     }
 };
 

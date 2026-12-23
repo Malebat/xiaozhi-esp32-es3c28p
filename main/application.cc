@@ -530,10 +530,18 @@ void Application::CheckNewVersion() {
         retry_delay = 10;  // Reset retry delay
 
         if (ota_->HasNewVersion()) {
-            if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
-                return;  // This line will never be reached after reboot
-            }
-            // If upgrade failed, continue to normal operation
+            // Automatic firmware installation is disabled for this custom board
+            // build: keep the startup request (it also supplies MQTT/WebSocket
+            // config, server time and activation), but never download or flash a
+            // server-provided image. Firmware is installed manually via USB.
+            const auto& firmware_version = ota_->GetFirmwareVersion();
+            ESP_LOGW(TAG,
+                     "New firmware available: %s (current %s); automatic upgrade disabled, "
+                     "download skipped",
+                     firmware_version.c_str(), ota_->GetCurrentVersion().c_str());
+            board.LogEvent("firmware:" + firmware_version,
+                           "New firmware available: " + firmware_version + " (current " +
+                               ota_->GetCurrentVersion() + ", auto-upgrade disabled)");
         }
 
         // No new version, mark the current version as valid
