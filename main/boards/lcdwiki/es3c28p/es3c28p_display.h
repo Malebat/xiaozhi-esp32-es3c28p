@@ -12,6 +12,8 @@ public:
 
     void SetupUI() override;
     void UpdateStatusBar(bool update_all = false) override;
+    void SetStatus(const char* status) override;
+    void ShowNotification(const char* notification, int duration_ms = 3000) override;
     void SetTheme(Theme* theme) override;
     bool SetEmotion(const char* emotion) override;
 
@@ -20,6 +22,7 @@ private:
 
     lv_obj_t* battery_percent_label_ = nullptr;
     lv_obj_t* temperature_label_ = nullptr;
+    lv_obj_t* status_message_label_ = nullptr;
     int64_t last_telemetry_update_us_ = 0;
 
     // Top-bar volume button and the volume panel it toggles.
@@ -52,6 +55,7 @@ private:
     int64_t suppress_taps_until_us_ = 0;
 
     void CreateVolumeUi();
+    void PositionBelowTopBar(lv_obj_t* label);
     void ApplyThemeToVolumeUi();
     void RefreshVolumeUi(int volume, bool force_slider);
     void SyncVolumeFromCodec();

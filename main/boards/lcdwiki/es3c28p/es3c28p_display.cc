@@ -27,6 +27,12 @@ constexpr int kTopButtonSize = 28;
 constexpr int kPanelButtonSize = 32;
 constexpr int kDefaultVolume = 70;
 constexpr int kDefaultBrightness = 75;
+
+bool IsStartupUiState() {
+    auto state = Application::GetInstance().GetDeviceState();
+    return state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring ||
+           state == kDeviceStateActivating;
+}
 }  // namespace
 
 void Es3c28pDisplay::SetupUI() {
@@ -66,6 +72,29 @@ void Es3c28pDisplay::SetupUI() {
     if (emoji_image_ != nullptr) {
         lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
     }
+
+    // Notifications such as "Connecting to <SSID>..." and "Connected to
+    // <SSID>" used to be drawn by status_bar_ on top of the top-bar row,
+    // overlapping the clock and status icons. Reparent the notification label
+    // to the screen and place it just below the top bar, with room for wider
+    // connection messages so they do not wrap over the status area.
+    if (notification_label_ != nullptr) {
+        lv_obj_set_parent(notification_label_, lv_screen_active());
+        lv_obj_set_width(notification_label_, LV_HOR_RES - 16);
+        PositionBelowTopBar(notification_label_);
+    }
+
+    // Startup status texts ("Checking for new version...", "Loading
+    // protocol...", "Activating...") are sent through SetStatus() and would
+    // otherwise replace/overlap the clock in the top bar. Keep a dedicated
+    // label below the top bar for them; the stock status_label_ remains
+    // reserved for the idle clock and in-dialog states.
+    status_message_label_ = lv_label_create(lv_screen_active());
+    lv_obj_set_width(status_message_label_, LV_HOR_RES - 16);
+    lv_obj_set_style_text_align(status_message_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(status_message_label_, "");
+    lv_obj_add_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN);
+    PositionBelowTopBar(status_message_label_);
 
     // Lift the Wi-Fi/network glyph by 4 px. It sits in a flex row, where
     // translate offsets are not reliably visible, so use a layout margin pair
@@ -237,6 +266,61 @@ void Es3c28pDisplay::CreateVolumeUi() {
     RefreshVolumeUi(kDefaultVolume, true);
 }
 
+void Es3c28pDisplay::PositionBelowTopBar(lv_obj_t* label) {
+    if (label == nullptr) {
+        return;
+    }
+    lv_obj_t* screen = lv_screen_active();
+    lv_obj_update_layout(screen);
+    if (top_bar_ != nullptr) {
+        lv_obj_align_to(label, top_bar_, LV_ALIGN_OUT_BOTTOM_MID, 0, 4);
+    } else {
+        lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 40);
+    }
+}
+
+void Es3c28pDisplay::SetStatus(const char* status) {
+    if (status == nullptr) {
+        return;
+    }
+
+    if (!IsStartupUiState() || status_message_label_ == nullptr) {
+        {
+            DisplayLockGuard lock(this);
+            if (status_message_label_ != nullptr) {
+                lv_obj_add_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        LvglDisplay::SetStatus(status);
+        return;
+    }
+
+    DisplayLockGuard lock(this);
+    if (notification_timer_ != nullptr && esp_timer_is_active(notification_timer_)) {
+        esp_timer_stop(notification_timer_);
+    }
+    if (notification_label_ != nullptr) {
+        lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (status_label_ != nullptr) {
+        lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_label_set_text(status_message_label_, status);
+    lv_obj_remove_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN);
+    PositionBelowTopBar(status_message_label_);
+    last_status_update_time_ = std::chrono::system_clock::now();
+}
+
+void Es3c28pDisplay::ShowNotification(const char* notification, int duration_ms) {
+    {
+        DisplayLockGuard lock(this);
+        if (status_message_label_ != nullptr) {
+            lv_obj_add_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    LvglDisplay::ShowNotification(notification, duration_ms);
+}
+
 void Es3c28pDisplay::ApplyThemeToVolumeUi() {
     auto* theme = static_cast<LvglTheme*>(current_theme_);
     if (theme == nullptr) {
@@ -270,6 +354,11 @@ void Es3c28pDisplay::ApplyThemeToVolumeUi() {
 void Es3c28pDisplay::SetTheme(Theme* theme) {
     LcdDisplay::SetTheme(theme);
     ApplyThemeToVolumeUi();
+    {
+        DisplayLockGuard lock(this);
+        PositionBelowTopBar(notification_label_);
+        PositionBelowTopBar(status_message_label_);
+    }
 }
 
 bool Es3c28pDisplay::SetEmotion(const char* emotion) {
@@ -628,6 +717,7 @@ void Es3c28pDisplay::OnVolumeSliderReleased(lv_event_t* event) {
 void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
     LvglDisplay::UpdateStatusBar(update_all);
 
+    const bool startup_state = IsStartupUiState();
     {
         // The network icon appears after SetupUI(); keep the temperature label
         // anchored to its right edge as the icon text changes. The +4 px y
@@ -636,6 +726,17 @@ void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
         DisplayLockGuard lock(this);
         if (temperature_label_ != nullptr && network_label_ != nullptr) {
             lv_obj_align_to(temperature_label_, network_label_, LV_ALIGN_OUT_RIGHT_MID, 4, 4);
+        }
+        // Keep the top-bar status slot free during startup UI states (the
+        // notification timer in the base class unhides status_label_ when a
+        // notification expires) and hide the startup message outside them.
+        if (startup_state) {
+            if (status_label_ != nullptr && !lv_obj_has_flag(status_label_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+            }
+        } else if (status_message_label_ != nullptr &&
+                   !lv_obj_has_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN);
         }
     }
 
