@@ -256,7 +256,7 @@ void Es3c28pDisplay::CreateVolumeUi() {
         create_icon_button(lv_screen_active(), kTopButtonSize, MATERIAL_SYMBOLS_VOLUME_UP,
                            OnVolumeButtonClicked, this, &volume_button_icon_);
     lv_obj_align(volume_button_, LV_ALIGN_TOP_RIGHT, -7, 3);
-    lv_obj_set_ext_click_area(volume_button_, 10);
+    lv_obj_set_ext_click_area(volume_button_, 12);
 
     // Floating panel above the chat area, hidden until the top-bar button is
     // tapped. It is a child of the active screen so it stays above the chat
@@ -653,7 +653,7 @@ void Es3c28pDisplay::CreatePlayerUi() {
     player_button_ = make_icon_button(screen, 28, MATERIAL_SYMBOLS_MUSIC_NOTE,
                                       OnPlayerButtonClicked, this, &player_button_icon_);
     lv_obj_align(player_button_, LV_ALIGN_TOP_RIGHT, -39, 3);
-    lv_obj_set_ext_click_area(player_button_, 8);
+    lv_obj_set_ext_click_area(player_button_, 12);
 
     player_panel_ = lv_obj_create(screen);
     lv_obj_set_size(player_panel_, 300, 194);
@@ -1124,40 +1124,25 @@ void Es3c28pDisplay::ToggleBacklight() {
     }
 }
 
-bool Es3c28pDisplay::IsPointInObj(const lv_obj_t* obj, const lv_point_t& point, int extra) {
-    if (obj == nullptr || lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) {
-        return false;
+bool Es3c28pDisplay::IsTouchUiObject(const lv_obj_t* obj) const {
+    for (const lv_obj_t* current = obj; current != nullptr; current = lv_obj_get_parent(current)) {
+        if (current == volume_button_ || current == volume_panel_ || current == player_button_ ||
+            current == player_panel_) {
+            return true;
+        }
     }
-    lv_area_t area;
-    lv_obj_get_coords(obj, &area);
-    return point.x >= area.x1 - extra && point.x <= area.x2 + extra && point.y >= area.y1 - extra &&
-           point.y <= area.y2 + extra;
+    return false;
 }
 
-bool Es3c28pDisplay::IsPointInVolumeUi(const lv_point_t& point) const {
-    if (IsPointInObj(volume_button_, point, 10)) {
-        return true;
-    }
-    if (IsPointInObj(player_button_, point, 8)) {
-        return true;
-    }
-    if (IsPointInObj(volume_panel_, point, 0)) {
-        return true;
-    }
-    return IsPointInObj(player_panel_, point, 0);
-}
-
-void Es3c28pDisplay::HandleShortClick(lv_indev_t* indev) {
+void Es3c28pDisplay::HandleShortClick(lv_indev_t* indev, lv_obj_t* clicked_obj) {
     if (indev == nullptr) {
         return;
     }
 
-    lv_point_t point;
-    lv_indev_get_point(indev, &point);
-
-    // Taps on the volume button/panel belong to those widgets, never to the
-    // chat tap recognizer.
-    if (IsPointInVolumeUi(point)) {
+    // Taps on the on-screen controls belong to the LVGL object that actually
+    // received the press (its buttons, sliders, panels and children), never to
+    // the chat tap recognizer. Decide from the event's object, not coordinates.
+    if (IsTouchUiObject(clicked_obj)) {
         if (player_panel_ != nullptr && !lv_obj_has_flag(player_panel_, LV_OBJ_FLAG_HIDDEN)) {
             NotePlayerPanelActivity();
         }
@@ -1189,6 +1174,8 @@ void Es3c28pDisplay::HandleShortClick(lv_indev_t* indev) {
         return;
     }
 
+    lv_point_t point;
+    lv_indev_get_point(indev, &point);
     ESP_LOGI(TAG, "Tap at (%d, %d)", static_cast<int>(point.x), static_cast<int>(point.y));
     // Consume the short click so no widget underneath reacts to it.
     lv_indev_stop_processing(indev);
@@ -1240,7 +1227,8 @@ void Es3c28pDisplay::OnShortClick(lv_event_t* event) {
     if (self == nullptr) {
         return;
     }
-    self->HandleShortClick(self->touch_indev_);
+    auto* clicked_obj = static_cast<lv_obj_t*>(lv_event_get_param(event));
+    self->HandleShortClick(self->touch_indev_, clicked_obj);
 }
 
 void Es3c28pDisplay::OnClickConsume(lv_event_t* event) {
@@ -1248,10 +1236,9 @@ void Es3c28pDisplay::OnClickConsume(lv_event_t* event) {
     if (self == nullptr || self->touch_indev_ == nullptr) {
         return;
     }
-    lv_point_t point;
-    lv_indev_get_point(self->touch_indev_, &point);
-    // Let clicks inside the volume UI reach their widgets; swallow all others.
-    if (self->IsPointInVolumeUi(point)) {
+    auto* clicked_obj = static_cast<lv_obj_t*>(lv_event_get_param(event));
+    // Let clicks on the on-screen controls reach their widgets; swallow all others.
+    if (self->IsTouchUiObject(clicked_obj)) {
         return;
     }
     lv_indev_stop_processing(self->touch_indev_);

@@ -147,9 +147,8 @@ private:
     void ApplyPendingVolume();
     void CancelPendingTap();
     void ToggleBacklight();
-    void HandleShortClick(lv_indev_t* indev);
-    bool IsPointInVolumeUi(const lv_point_t& point) const;
-    static bool IsPointInObj(const lv_obj_t* obj, const lv_point_t& point, int extra);
+    void HandleShortClick(lv_indev_t* indev, lv_obj_t* clicked_obj);
+    bool IsTouchUiObject(const lv_obj_t* obj) const;
 
     static void SingleTapTimerCallback(void* arg);
     static void OnShortClick(lv_event_t* event);
