@@ -359,10 +359,10 @@ Fontanka.ru...»).
 - `NewsService` (`news_service.h/.cc`) runs a dedicated FreeRTOS task `news`
   (6144-byte stack, priority 2). HTTPS requests (`CreateHttp`, connection id 5,
   timeout 8 s, system CA bundle via the network stack) go to
-  `https://st-pb.ru/ainews.php`; the application event loop and the tool
+  `https://<server>/ainews.php`; the application event loop and the tool
   callback never wait on the network.
 - The server tracks delivered news per client, so service polls use
-  `https://st-pb.ru/ainews.php?test=1` (test mode does not consume unread news).
+  `https://<server>/ainews.php?test=1` (test mode does not consume unread news).
   The worker polls in test mode on `NetworkEvent::Connected`, every 5 minutes,
   and retries failures with backoff 30 s → 2 min → 5 min, waiting for system
   time sync before the first HTTPS request.
