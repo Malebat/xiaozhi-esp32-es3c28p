@@ -8,6 +8,7 @@
 #include "es3c28p_display.h"
 #include "es3c28p_led.h"
 #include "mcp_server.h"
+#include "news_service.h"
 #include "sd_audio_player.h"
 #include "sd_card.h"
 #include "weather_service.h"
@@ -79,6 +80,7 @@ private:
     Es3c28pDisplay* display_ = nullptr;
     SdCard sd_card_;
     WeatherService weather_service_;
+    NewsService news_service_;
     SdAudioPlayer sd_player_;
     AdcBatteryMonitor adc_battery_monitor_;
     temperature_sensor_handle_t temp_sensor_ = nullptr;
@@ -303,13 +305,16 @@ public:
         GetBacklight()->RestoreBrightness();
 
         // Register before Application::StartNetwork() so the first Connected
-        // event triggers the initial weather fetch. Application later sets its
-        // own primary callback; WifiBoard keeps both.
+        // event triggers the initial weather fetch and news fetch. Application
+        // later sets its own primary callback; WifiBoard keeps both.
+        news_service_.Start();
         AddNetworkEventCallback([this](NetworkEvent event, const std::string&) {
             if (event == NetworkEvent::Connected) {
                 weather_service_.OnNetworkConnected();
+                news_service_.OnNetworkConnected();
             } else if (event == NetworkEvent::Disconnected) {
                 weather_service_.OnNetworkDisconnected();
+                news_service_.OnNetworkDisconnected();
             }
         });
         weather_service_.Start([this](const WeatherInfo& info) {
@@ -571,6 +576,15 @@ public:
                     "and whether the manual LED is on.",
                     PropertyList(),
                     [this, led](const PropertyList&) -> ReturnValue { return LedStatusJson(led); });
+
+        mcp.AddTool(
+            "News.GetHeadlines",
+            "Получить свежие заголовки новостей Санкт-Петербурга с Fontanka.ru. Используй, когда "
+            "пользователь спрашивает \"Что нового?\", \"Какие новости?\", \"Расскажи новости\".",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                return news_service_.GetHeadlinesText();
+            });
+        ESP_LOGI(TAG, "Thing registered: News.GetHeadlines");
     }
 
     virtual AudioCodec* GetAudioCodec() override {

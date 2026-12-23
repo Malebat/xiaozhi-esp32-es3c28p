@@ -312,6 +312,34 @@ is handled by the MCP property schema (0-255 / 0-100). All LED updates are
 mutex-protected; the blink timer is cancelled on manual commands and guarded
 by an active flag so a late timer callback cannot override the manual color.
 
+## News headlines (`News.GetHeadlines`, additional)
+
+The current Xiaozhi v2.6.0 codebase has no legacy `main/iot`/`ThingManager`
+framework (removed in v1.8.0), so the news "Thing" is exposed through the
+board's MCP tool with the requested name `News.GetHeadlines` and the Russian
+LLM description («Получить свежие заголовки новостей Санкт-Петербурга с
+Fontanka.ru...»).
+
+- `NewsService` (`news_service.h/.cc`) runs a dedicated FreeRTOS task `news`
+  (6144-byte stack, priority 2). HTTPS requests (`CreateHttp`, connection id 5,
+  timeout 8 s, system CA bundle via the network stack) go to
+  `https://st-pb.ru/ainews.php`; the application event loop and the tool
+  callback never wait on the network.
+- The worker fetches on `NetworkEvent::Connected`, refreshes every 5 minutes,
+  retries failed requests with backoff 30 s → 2 min → 5 min, and waits for
+  system time sync before the first HTTPS request.
+- JSON is parsed with `cJSON`: `headlines` (array of strings, first 5 are kept)
+  and `has_new` (bool). UART logs show the request (`News request: GET ...`),
+  HTTP 200 response (size and first 512 bytes), parsed headlines and updates.
+- `GetHeadlinesText()` returns the cached result immediately and requests a
+  background refresh: first 5 headlines separated by `\n` when `has_new` is
+  true, «Новых новостей нет» when `has_new` is false, and «Не удалось получить
+  новости» when offline, the last fetch failed, or no result exists yet.
+- Memory after adding the news task: ~94.9 KB free internal SRAM in idle
+  (was ~102.6 KB), largest contiguous block ~48 KB, startup watermark unchanged
+  at 33 468 B; app binary grows ~0.3 KB (`xiaozhi.bin` 0x33d790 bytes, 18%
+  free in the app partition).
+
 ## Known limitations (Stage 1/2)
 
 - Wi-Fi provisioning uses the stock hotspot portal: with no saved network the
