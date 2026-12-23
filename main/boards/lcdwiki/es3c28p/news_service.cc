@@ -18,8 +18,12 @@
 namespace {
 constexpr uint32_t kConnectedBit = BIT0;
 constexpr uint32_t kDisconnectedBit = BIT1;
-constexpr uint32_t kRefreshBit = BIT2;
-constexpr const char* kNewsUrl = "https://st-pb.ru/ainews.php";
+constexpr uint32_t kUserRequestBit = BIT2;
+// Real request made on behalf of the user (no `test`): the service marks the
+// returned headlines as sent so they are not repeated on the next request.
+constexpr const char* kNewsUserUrl = "https://st-pb.ru/ainews.php";
+// Service/background poll: `test` does not consume unread news for the user.
+constexpr const char* kNewsTestUrl = "https://st-pb.ru/ainews.php?test=1";
 }  // namespace
 
 NewsService::NewsService() = default;
@@ -47,7 +51,7 @@ void NewsService::Start() {
         return;
     }
     started_ = true;
-    ESP_LOGI(TAG, "News service started (%s)", kNewsUrl);
+    ESP_LOGI(TAG, "News service started (user %s, service poll %s)", kNewsUserUrl, kNewsTestUrl);
 }
 
 void NewsService::TaskEntry(void* arg) {
@@ -73,6 +77,37 @@ void NewsService::OnNetworkDisconnected() {
     xEventGroupSetBits(static_cast<EventGroupHandle_t>(event_group_), kDisconnectedBit);
 }
 
+void NewsService::RequestHeadlines(Completion completion) {
+    if (!started_ || event_group_ == nullptr || !completion) {
+        if (completion) {
+            completion("Не удалось получить новости");
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_requests_.push_back(std::move(completion));
+    }
+    xEventGroupSetBits(static_cast<EventGroupHandle_t>(event_group_), kUserRequestBit);
+}
+
+std::vector<NewsService::Completion> NewsService::TakePendingRequests() {
+    std::vector<Completion> pending;
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending.swap(pending_requests_);
+    return pending;
+}
+
+void NewsService::FailPendingRequests() {
+    auto pending = TakePendingRequests();
+    for (auto& completion : pending) {
+        completion("Не удалось получить новости");
+    }
+    if (!pending.empty()) {
+        ESP_LOGW(TAG, "News user request failed: offline");
+    }
+}
+
 void NewsService::Run() {
     auto group = static_cast<EventGroupHandle_t>(event_group_);
     TickType_t wait_ticks = portMAX_DELAY;
@@ -81,32 +116,38 @@ void NewsService::Run() {
 
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(
-            group, kConnectedBit | kDisconnectedBit | kRefreshBit, pdTRUE, pdFALSE, wait_ticks);
+            group, kConnectedBit | kDisconnectedBit | kUserRequestBit, pdTRUE, pdFALSE, wait_ticks);
 
-        bool fetch_now = false;
+        bool poll_now = false;
         if (bits & kDisconnectedBit) {
             online_.store(false);
+            FailPendingRequests();
         }
         if (bits & kConnectedBit) {
             online_.store(true);
             retry_delay_ms = kInitialRetryMs;
-            fetch_now = true;
-        }
-        if (bits & kRefreshBit) {
-            if (online_.load()) {
-                fetch_now = true;
-            }
+            poll_now = true;
         }
         if (bits == 0) {
-            // Timed wait expired: periodic refresh while online.
-            fetch_now = online_.load();
+            // Timed wait expired: periodic service poll while online.
+            poll_now = online_.load();
         }
 
-        if (fetch_now && online_.load()) {
+        // User-requested headlines (real GET, no `test`) take priority over the
+        // background test poll.
+        size_t pending_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pending_count = pending_requests_.size();
+        }
+        if (pending_count > 0) {
+            if (!online_.load()) {
+                FailPendingRequests();
+                wait_ticks = portMAX_DELAY;
+                continue;
+            }
             time_t now = time(nullptr);
             if (static_cast<int64_t>(now) < kMinValidEpoch) {
-                // HTTPS certificate validation needs the server time synced by
-                // the OTA/config request; wait for it instead of failing.
                 if (!time_wait_logged) {
                     ESP_LOGI(TAG, "Waiting for system time sync before news request");
                     time_wait_logged = true;
@@ -118,14 +159,49 @@ void NewsService::Run() {
 
             std::vector<std::string> headlines;
             bool has_new = false;
-            if (Fetch(headlines, has_new)) {
-                PublishSuccess(headlines, has_new, static_cast<int64_t>(now));
+            bool ok = Fetch(kNewsUserUrl, "user", headlines, has_new);
+            std::string text =
+                ok ? FormatHeadlines(headlines, has_new) : "Не удалось получить новости";
+            if (ok) {
+                ESP_LOGI(TAG, "News user request updated: has_new=%s, headlines=%u:",
+                         has_new ? "true" : "false", static_cast<unsigned>(headlines.size()));
+                for (size_t i = 0; i < headlines.size(); ++i) {
+                    ESP_LOGI(TAG, "  [%u] %s", static_cast<unsigned>(i + 1), headlines[i].c_str());
+                }
+            } else {
+                ESP_LOGW(TAG, "News user request failed");
+            }
+            auto pending = TakePendingRequests();
+            for (auto& completion : pending) {
+                completion(text);
+            }
+            retry_delay_ms = kInitialRetryMs;
+            wait_ticks = pdMS_TO_TICKS(kRefreshIntervalMs);
+            continue;
+        }
+
+        if (poll_now && online_.load()) {
+            time_t now = time(nullptr);
+            if (static_cast<int64_t>(now) < kMinValidEpoch) {
+                if (!time_wait_logged) {
+                    ESP_LOGI(TAG, "Waiting for system time sync before news request");
+                    time_wait_logged = true;
+                }
+                wait_ticks = pdMS_TO_TICKS(kTimeWaitMs);
+                continue;
+            }
+            time_wait_logged = false;
+
+            std::vector<std::string> headlines;
+            bool has_new = false;
+            if (Fetch(kNewsTestUrl, "test", headlines, has_new)) {
+                ESP_LOGI(TAG, "Service news poll updated: has_new=%s, headlines=%u",
+                         has_new ? "true" : "false", static_cast<unsigned>(headlines.size()));
                 retry_delay_ms = kInitialRetryMs;
                 wait_ticks = pdMS_TO_TICKS(kRefreshIntervalMs);
             } else {
-                PublishFailure();
                 wait_ticks = pdMS_TO_TICKS(retry_delay_ms);
-                ESP_LOGW(TAG, "News request failed, retrying in %u s",
+                ESP_LOGW(TAG, "Service news poll failed, retrying in %u s",
                          static_cast<unsigned>(retry_delay_ms / 1000));
                 retry_delay_ms = std::min<uint32_t>(retry_delay_ms * 2, kMaxRetryMs);
             }
@@ -137,7 +213,8 @@ void NewsService::Run() {
     }
 }
 
-bool NewsService::Fetch(std::vector<std::string>& headlines, bool& has_new) {
+bool NewsService::Fetch(const char* url, const char* kind, std::vector<std::string>& headlines,
+                        bool& has_new) {
     auto* network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         ESP_LOGW(TAG, "News request skipped: no network");
@@ -152,20 +229,20 @@ bool NewsService::Fetch(std::vector<std::string>& headlines, bool& has_new) {
     http->SetTimeout(kHttpTimeoutMs);
     http->SetHeader("Accept", "application/json");
 
-    ESP_LOGI(TAG, "News request: GET %s", kNewsUrl);
-    if (auto opened = http->Open("GET", kNewsUrl); !opened) {
-        ESP_LOGW(TAG, "News open failed: %s", opened.error().ToString().c_str());
+    ESP_LOGI(TAG, "News request (%s): GET %s", kind, url);
+    if (auto opened = http->Open("GET", url); !opened) {
+        ESP_LOGW(TAG, "News open failed (%s): %s", kind, opened.error().ToString().c_str());
         return false;
     }
 
     auto status = http->GetStatusCode();
     if (!status) {
-        ESP_LOGW(TAG, "News status failed: %s", status.error().ToString().c_str());
+        ESP_LOGW(TAG, "News status failed (%s): %s", kind, status.error().ToString().c_str());
         http->Close();
         return false;
     }
     if (*status != 200) {
-        ESP_LOGW(TAG, "News request returned HTTP %d", *status);
+        ESP_LOGW(TAG, "News request returned HTTP %d (%s)", *status, kind);
         http->Close();
         return false;
     }
@@ -173,15 +250,16 @@ bool NewsService::Fetch(std::vector<std::string>& headlines, bool& has_new) {
     std::string body = http->ReadAll();
     http->Close();
     if (body.empty() || body.size() > kMaxResponseBytes) {
-        ESP_LOGW(TAG, "News response has unexpected size: %u", static_cast<unsigned>(body.size()));
+        ESP_LOGW(TAG, "News response has unexpected size (%s): %u", kind,
+                 static_cast<unsigned>(body.size()));
         return false;
     }
-    ESP_LOGI(TAG, "News response: HTTP 200, %u bytes: %.512s", static_cast<unsigned>(body.size()),
-             body.c_str());
+    ESP_LOGI(TAG, "News response (%s): HTTP 200, %u bytes: %.512s", kind,
+             static_cast<unsigned>(body.size()), body.c_str());
 
     cJSON* root = cJSON_Parse(body.c_str());
     if (root == nullptr) {
-        ESP_LOGW(TAG, "News response is not valid JSON");
+        ESP_LOGW(TAG, "News response is not valid JSON (%s)", kind);
         return false;
     }
 
@@ -192,7 +270,7 @@ bool NewsService::Fetch(std::vector<std::string>& headlines, bool& has_new) {
         cJSON* items = cJSON_GetObjectItem(root, "headlines");
         cJSON* has_new_item = cJSON_GetObjectItem(root, "has_new");
         if (!cJSON_IsArray(items) || !cJSON_IsBool(has_new_item)) {
-            ESP_LOGW(TAG, "News response is missing headlines/has_new");
+            ESP_LOGW(TAG, "News response is missing headlines/has_new (%s)", kind);
             break;
         }
         parsed_has_new = cJSON_IsTrue(has_new_item);
@@ -219,62 +297,19 @@ bool NewsService::Fetch(std::vector<std::string>& headlines, bool& has_new) {
     return true;
 }
 
-void NewsService::PublishSuccess(const std::vector<std::string>& headlines, bool has_new,
-                                 int64_t now) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        snapshot_.has_result = true;
-        snapshot_.last_failed = false;
-        snapshot_.has_new = has_new;
-        snapshot_.headlines = headlines;
-        snapshot_.updated_at = now;
-    }
-    ESP_LOGI(TAG, "News updated: has_new=%s, headlines=%u%s", has_new ? "true" : "false",
-             static_cast<unsigned>(headlines.size()), headlines.empty() ? "" : ":");
-    for (size_t i = 0; i < headlines.size(); ++i) {
-        ESP_LOGI(TAG, "  [%u] %s", static_cast<unsigned>(i + 1), headlines[i].c_str());
-    }
-}
-
-void NewsService::PublishFailure() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    snapshot_.last_failed = true;
-}
-
-std::string NewsService::GetHeadlinesText() {
-    Snapshot snapshot;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        snapshot = snapshot_;
-    }
-    if (event_group_ != nullptr && online_.load()) {
-        xEventGroupSetBits(static_cast<EventGroupHandle_t>(event_group_), kRefreshBit);
-    }
-
-    if (!online_.load() || snapshot.last_failed || !snapshot.has_result) {
-        ESP_LOGW(TAG, "GetHeadlines: news unavailable (online=%d failed=%d has_result=%d)",
-                 online_.load() ? 1 : 0, snapshot.last_failed ? 1 : 0, snapshot.has_result ? 1 : 0);
-        return "Не удалось получить новости";
-    }
-
-    if (!snapshot.has_new) {
-        ESP_LOGI(TAG, "GetHeadlines: %u cached headlines, has_new=false",
-                 static_cast<unsigned>(snapshot.headlines.size()));
+std::string NewsService::FormatHeadlines(const std::vector<std::string>& headlines, bool has_new) {
+    if (!has_new) {
         return "Новых новостей нет";
     }
-
     std::string text;
-    for (size_t i = 0; i < snapshot.headlines.size(); ++i) {
+    for (size_t i = 0; i < headlines.size(); ++i) {
         if (i > 0) {
             text += '\n';
         }
-        text += snapshot.headlines[i];
+        text += headlines[i];
     }
     if (text.empty()) {
-        ESP_LOGI(TAG, "GetHeadlines: has_new=true but no headlines");
         return "Новых новостей нет";
     }
-    ESP_LOGI(TAG, "GetHeadlines: %u cached headlines, has_new=true",
-             static_cast<unsigned>(snapshot.headlines.size()));
     return text;
 }

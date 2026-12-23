@@ -577,12 +577,15 @@ public:
                     PropertyList(),
                     [this, led](const PropertyList&) -> ReturnValue { return LedStatusJson(led); });
 
-        mcp.AddTool(
+        mcp.AddAsyncTool(
             "News.GetHeadlines",
             "Получить свежие заголовки новостей Санкт-Петербурга с Fontanka.ru. Используй, когда "
             "пользователь спрашивает \"Что нового?\", \"Какие новости?\", \"Расскажи новости\".",
-            PropertyList(), [this](const PropertyList&) -> ReturnValue {
-                return news_service_.GetHeadlinesText();
+            PropertyList(), [this](const PropertyList&, ToolCompletion completion) {
+                news_service_.RequestHeadlines(
+                    [completion = std::move(completion)](std::string text) {
+                        completion(ToolResult(std::move(text)));
+                    });
             });
         ESP_LOGI(TAG, "Thing registered: News.GetHeadlines");
     }

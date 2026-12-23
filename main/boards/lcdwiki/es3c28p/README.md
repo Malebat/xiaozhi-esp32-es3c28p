@@ -325,20 +325,30 @@ Fontanka.ru...»).
   timeout 8 s, system CA bundle via the network stack) go to
   `https://st-pb.ru/ainews.php`; the application event loop and the tool
   callback never wait on the network.
-- The worker fetches on `NetworkEvent::Connected`, refreshes every 5 minutes,
-  retries failed requests with backoff 30 s → 2 min → 5 min, and waits for
-  system time sync before the first HTTPS request.
+- The server tracks delivered news per client, so service polls use
+  `https://st-pb.ru/ainews.php?test=1` (test mode does not consume unread news).
+  The worker polls in test mode on `NetworkEvent::Connected`, every 5 minutes,
+  and retries failures with backoff 30 s → 2 min → 5 min, waiting for system
+  time sync before the first HTTPS request.
+- `News.GetHeadlines` is registered with `McpServer::AddAsyncTool`: the MCP
+  callback queues a real request **without `test`** to the worker and returns;
+  the worker performs the GET, parses the response and completes the tool
+  asynchronously. The completion is marshalled back to the main task by
+  `McpServer` before the JSON-RPC result is sent, so an 8 s HTTP timeout never
+  blocks the event loop.
 - JSON is parsed with `cJSON`: `headlines` (array of strings, first 5 are kept)
-  and `has_new` (bool). UART logs show the request (`News request: GET ...`),
-  HTTP 200 response (size and first 512 bytes), parsed headlines and updates.
-- `GetHeadlinesText()` returns the cached result immediately and requests a
-  background refresh: first 5 headlines separated by `\n` when `has_new` is
-  true, «Новых новостей нет» when `has_new` is false, and «Не удалось получить
-  новости» when offline, the last fetch failed, or no result exists yet.
-- Memory after adding the news task: ~94.9 KB free internal SRAM in idle
-  (was ~102.6 KB), largest contiguous block ~48 KB, startup watermark unchanged
-  at 33 468 B; app binary grows ~0.3 KB (`xiaozhi.bin` 0x33d790 bytes, 18%
-  free in the app partition).
+  and `has_new` (bool). UART logs show the request (`News request (user|test):
+  GET ...`), HTTP 200 response (size and first 512 bytes), parsed headlines and
+  updates.
+- The tool returns headlines from the real user request: first 5 headlines
+  separated by `\n` when `has_new` is true, «Новых новостей нет» when `has_new`
+  is false, and «Не удалось получить новости» when offline, the fetch failed,
+  or the response was invalid/missing fields.
+- Memory with the news task: ~95.3 KB free internal SRAM in idle (95 351 B;
+  ~102.6 KB before news), ~91.6–92.0 KB during a news dialog, startup watermark
+  unchanged at 33 468 B, largest contiguous block after AFE ~48 KB;
+  `xiaozhi.bin` is 0x33ddc0 bytes with 0xb2240 bytes (18%) free in the app
+  partition.
 
 ## Known limitations (Stage 1/2)
 

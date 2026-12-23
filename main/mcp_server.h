@@ -78,6 +78,11 @@ using ReturnValue = std::variant<bool, int, std::string, cJSON*, ImageContent*>;
 using ToolResult = std::expected<ReturnValue, std::string>;
 using ToolCallback = std::function<ToolResult(const PropertyList&)>;
 using ContextToolCallback = ToolResult (*)(const PropertyList&, const McpRequestContext&);
+using ToolCompletion = std::function<void(ToolResult)>;
+// Invoked in the main application task. The callback returns immediately and
+// calls the completion exactly once, possibly from another task; the response
+// is then marshalled back to the main task before being sent.
+using AsyncToolCallback = std::function<void(const PropertyList&, ToolCompletion)>;
 
 // kPropertyTypeNumber is a JSON Schema "number": any finite value, read with value<double>().
 enum PropertyType {
@@ -426,6 +431,7 @@ private:
     PropertyList properties_;
     ToolCallback callback_;
     ContextToolCallback context_callback_ = nullptr;
+    AsyncToolCallback async_callback_;
     bool user_only_ = false;
 
 public:
@@ -440,11 +446,23 @@ public:
           properties_(properties),
           context_callback_(callback) {}
 
+    McpTool(const std::string& name, const std::string& description, const PropertyList& properties,
+            AsyncToolCallback callback)
+        : name_(name),
+          description_(description),
+          properties_(properties),
+          async_callback_(std::move(callback)) {}
+
     void set_user_only(bool user_only) { user_only_ = user_only; }
     inline const std::string& name() const { return name_; }
     inline const std::string& description() const { return description_; }
     inline const PropertyList& properties() const { return properties_; }
     inline bool user_only() const { return user_only_; }
+    inline bool is_async() const { return static_cast<bool>(async_callback_); }
+
+    void CallAsync(const PropertyList& properties, ToolCompletion completion) const {
+        async_callback_(properties, std::move(completion));
+    }
 
     std::string to_json() const {
         std::vector<std::string> required = properties_.GetRequired();
@@ -516,10 +534,8 @@ public:
         return json_str != nullptr ? std::string(json_str.get()) : std::string();
     }
 
-    std::expected<std::string, std::string> Call(const PropertyList& properties,
-                                                 const McpRequestContext& context = {}) {
-        auto callback_result = context_callback_ != nullptr ? context_callback_(properties, context)
-                                                            : callback_(properties);
+    static std::expected<std::string, std::string> ConvertResult(ToolResult callback_result,
+                                                                 const McpRequestContext& context) {
         if (!callback_result) {
             return std::unexpected(std::move(callback_result.error()));
         }
@@ -593,6 +609,13 @@ public:
         }
         return std::string(json_str.get());
     }
+
+    std::expected<std::string, std::string> Call(const PropertyList& properties,
+                                                 const McpRequestContext& context = {}) {
+        auto callback_result = context_callback_ != nullptr ? context_callback_(properties, context)
+                                                            : callback_(properties);
+        return ConvertResult(std::move(callback_result), context);
+    }
 };
 
 class McpServer {
@@ -616,6 +639,8 @@ public:
                  const PropertyList& properties, ToolCallback callback);
     void AddTool(const std::string& name, const std::string& description,
                  const PropertyList& properties, ContextToolCallback callback);
+    void AddAsyncTool(const std::string& name, const std::string& description,
+                      const PropertyList& properties, AsyncToolCallback callback);
     void AddUserOnlyTool(const std::string& name, const std::string& description,
                          const PropertyList& properties, ToolCallback callback);
     void ParseMessage(const cJSON* json, ResponseSender response_sender = nullptr);
@@ -640,6 +665,9 @@ private:
     std::shared_ptr<McpTool> FindTool(std::string_view name) const;
     void DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> tool,
                     const cJSON* tool_arguments, ResponseSender response_sender);
+    void FinishToolCall(const McpRequestContext& context,
+                        std::expected<std::string, std::string> result,
+                        const ResponseSender& response_sender);
 
     mutable std::mutex tools_mutex_;
     std::vector<std::shared_ptr<McpTool>> tools_;

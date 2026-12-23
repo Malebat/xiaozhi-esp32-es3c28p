@@ -72,6 +72,11 @@ void McpServer::AddTool(const std::string& name, const std::string& description,
     AddTool(std::make_unique<McpTool>(name, description, properties, callback));
 }
 
+void McpServer::AddAsyncTool(const std::string& name, const std::string& description,
+                             const PropertyList& properties, AsyncToolCallback callback) {
+    AddTool(std::make_unique<McpTool>(name, description, properties, std::move(callback)));
+}
+
 void McpServer::AddUserOnlyTool(const std::string& name, const std::string& description,
                                 const PropertyList& properties, ToolCallback callback) {
     auto tool = std::make_unique<McpTool>(name, description, properties, std::move(callback));
@@ -445,19 +450,39 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
     }
     Application::GetInstance().Schedule([this, context = std::move(context), tool = std::move(tool),
                                          arguments = std::move(arguments),
-                                         response_sender = std::move(response_sender)]() {
-        auto result = tool->Call(arguments, context);
-        if (!result) {
-            if (context.modern) {
-                std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
-                error += JsonString(result.error().c_str());
-                error += "}]}";
-                ReplyResult(context, error, response_sender);
-            } else {
-                ReplyError(context, result.error(), response_sender);
-            }
+                                         response_sender = std::move(response_sender)]() mutable {
+        if (tool->is_async()) {
+            tool->CallAsync(arguments, [this, context = std::move(context),
+                                        response_sender =
+                                            std::move(response_sender)](ToolResult result) mutable {
+                auto converted = McpTool::ConvertResult(std::move(result), context);
+                // Completion can be invoked from a worker task; marshal the
+                // reply back to the main task before sending it.
+                Application::GetInstance().Schedule([this, context = std::move(context),
+                                                     response_sender = std::move(response_sender),
+                                                     result = std::move(converted)]() mutable {
+                    FinishToolCall(context, std::move(result), response_sender);
+                });
+            });
             return;
         }
-        ReplyResult(context, *result, response_sender);
+        FinishToolCall(context, tool->Call(arguments, context), response_sender);
     });
+}
+
+void McpServer::FinishToolCall(const McpRequestContext& context,
+                               std::expected<std::string, std::string> result,
+                               const ResponseSender& response_sender) {
+    if (!result) {
+        if (context.modern) {
+            std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
+            error += JsonString(result.error().c_str());
+            error += "}]}";
+            ReplyResult(context, error, response_sender);
+        } else {
+            ReplyError(context, result.error(), response_sender);
+        }
+        return;
+    }
+    ReplyResult(context, *result, response_sender);
 }
