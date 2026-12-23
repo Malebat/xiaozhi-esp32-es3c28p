@@ -17,6 +17,34 @@
 
 #define TAG "Es3c28pDisplay"
 
+LV_FONT_DECLARE(font_noto_sans_basic_14_1);
+
+namespace {
+std::string FitPlayerText(const std::string& text, int32_t max_width) {
+    const lv_font_t* font = &font_noto_sans_basic_14_1;
+    lv_point_t size = {};
+    lv_text_get_size(&size, text.c_str(), font, 0, 0, 10000, LV_TEXT_FLAG_NONE);
+    if (size.x <= max_width) {
+        return text;
+    }
+    std::string result = text;
+    while (!result.empty()) {
+        while (!result.empty() && (static_cast<unsigned char>(result.back()) & 0xC0) == 0x80) {
+            result.pop_back();
+        }
+        if (!result.empty()) {
+            result.pop_back();
+        }
+        std::string candidate = result + "...";
+        lv_text_get_size(&size, candidate.c_str(), font, 0, 0, 10000, LV_TEXT_FLAG_NONE);
+        if (size.x <= max_width) {
+            return candidate;
+        }
+    }
+    return "...";
+}
+}  // namespace
+
 namespace {
 constexpr int kVolumeApplyIntervalUs = 100 * 1000;
 constexpr int kTapSuppressAfterPanelCloseUs = 300 * 1000;
@@ -39,6 +67,11 @@ void Es3c28pDisplay::SetupUI() {
     SpiLcdDisplay::SetupUI();
 
     DisplayLockGuard lock(this);
+
+    // Shift the top-bar clock/status slot left per design review (-15 then -1).
+    if (status_label_ != nullptr) {
+        lv_obj_align(status_label_, LV_ALIGN_CENTER, -16, 0);
+    }
 
     // Do not set an explicit font or text color on these labels: the text font
     // is swapped at runtime when assets are loaded (SetTextFont -> SetTheme),
@@ -115,13 +148,14 @@ void Es3c28pDisplay::SetupUI() {
     // the top-right corner and the charge is shifted slightly left.
     lv_obj_t* right_icons = top_bar_ != nullptr ? lv_obj_get_child(top_bar_, 1) : nullptr;
     if (right_icons != nullptr) {
-        lv_obj_set_style_margin_right(right_icons, 33, 0);
+        lv_obj_set_style_margin_right(right_icons, 66, 0);
 
         battery_percent_label_ = lv_label_create(right_icons);
         lv_label_set_text(battery_percent_label_, "--%");
         lv_obj_set_style_margin_left(battery_percent_label_, 4, 0);
     }
     CreateVolumeUi();
+    CreatePlayerUi();
 
     // Temperature sits just right of the Wi-Fi/network icon. Ignore the flex
     // layout of top_bar_ so the battery/status arrangement stays unchanged.
@@ -129,7 +163,7 @@ void Es3c28pDisplay::SetupUI() {
         temperature_label_ = lv_label_create(top_bar_);
         lv_obj_add_flag(temperature_label_, LV_OBJ_FLAG_IGNORE_LAYOUT);
         lv_label_set_text(temperature_label_, "--°C");
-        lv_obj_align_to(temperature_label_, network_label_, LV_ALIGN_OUT_RIGHT_MID, 4, 4);
+        lv_obj_align_to(temperature_label_, network_label_, LV_ALIGN_OUT_RIGHT_MID, 5, 4);
     }
 
     // Belt and braces for the messenger-style chat: have newly created
@@ -184,6 +218,7 @@ void Es3c28pDisplay::SetupUI() {
 
     lv_indev_add_event_cb(touch_indev_, OnShortClick, LV_EVENT_SHORT_CLICKED, this);
     lv_indev_add_event_cb(touch_indev_, OnClickConsume, LV_EVENT_CLICKED, this);
+    lv_indev_add_event_cb(touch_indev_, OnIndevPressed, LV_EVENT_PRESSED, this);
     ESP_LOGI(TAG, "Touch tap handler installed (double tap window %d ms)", kTapDoubleWindowMs);
 }
 
@@ -335,7 +370,7 @@ void Es3c28pDisplay::CreateWeatherUi() {
     lv_obj_set_pos(weather_icon_bolt_, 28, 16);
 
     weather_temp_label_ = lv_label_create(weather_box_);
-    lv_obj_set_pos(weather_temp_label_, 58, 10);
+    lv_obj_set_pos(weather_temp_label_, 61, 10);
     lv_label_set_text(weather_temp_label_, "--°C");
 
     weather_desc_label_ = lv_label_create(weather_box_);
@@ -488,12 +523,17 @@ void Es3c28pDisplay::UpdateWeatherVisibility() {
 
     const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
     DisplayLockGuard lock(this);
+    if (!idle && player_panel_ != nullptr && !lv_obj_has_flag(player_panel_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(player_panel_, LV_OBJ_FLAG_HIDDEN);
+    }
     const bool panel_open =
         volume_panel_ != nullptr && !lv_obj_has_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN);
+    const bool player_open =
+        player_panel_ != nullptr && !lv_obj_has_flag(player_panel_, LV_OBJ_FLAG_HIDDEN);
     const bool low_battery =
         low_battery_popup_ != nullptr && !lv_obj_has_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
     const bool has_messages = content_ != nullptr && lv_obj_get_child_cnt(content_) > 0;
-    const bool should_show = idle && !panel_open && !low_battery && !has_messages;
+    const bool should_show = idle && !panel_open && !player_open && !low_battery && !has_messages;
     const bool hidden = lv_obj_has_flag(weather_box_, LV_OBJ_FLAG_HIDDEN);
     if (should_show && hidden) {
         lv_obj_remove_flag(weather_box_, LV_OBJ_FLAG_HIDDEN);
@@ -582,6 +622,298 @@ void Es3c28pDisplay::ShowNotification(const char* notification, int duration_ms)
     UpdateWeatherVisibility();
 }
 
+void Es3c28pDisplay::CreatePlayerUi() {
+    lv_obj_t* screen = lv_screen_active();
+
+    auto make_icon_button = [](lv_obj_t* parent, int32_t size, const char* glyph, lv_event_cb_t cb,
+                               void* user_data, lv_obj_t** icon_out) -> lv_obj_t* {
+        lv_obj_t* button = lv_obj_create(parent);
+        lv_obj_set_size(button, size, size);
+        lv_obj_set_style_bg_opa(button, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(button, 0, 0);
+        lv_obj_set_style_pad_all(button, 0, 0);
+        lv_obj_set_style_radius(button, 8, 0);
+        lv_obj_set_style_shadow_width(button, 0, 0);
+        lv_obj_set_style_bg_color(button, lv_color_hex(0x808080), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(button, LV_OPA_30, LV_STATE_PRESSED);
+        lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_ext_click_area(button, 8);
+        lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, user_data);
+
+        lv_obj_t* icon = lv_label_create(button);
+        lv_label_set_text(icon, glyph);
+        lv_obj_center(icon);
+        if (icon_out != nullptr) {
+            *icon_out = icon;
+        }
+        return button;
+    };
+
+    // Screen-level button between the battery percentage and the volume button.
+    player_button_ = make_icon_button(screen, 28, MATERIAL_SYMBOLS_MUSIC_NOTE,
+                                      OnPlayerButtonClicked, this, &player_button_icon_);
+    lv_obj_align(player_button_, LV_ALIGN_TOP_RIGHT, -39, 3);
+    lv_obj_set_ext_click_area(player_button_, 8);
+
+    player_panel_ = lv_obj_create(screen);
+    lv_obj_set_size(player_panel_, 300, 194);
+    lv_obj_align(player_panel_, LV_ALIGN_TOP_MID, 0, 40);
+    lv_obj_set_style_radius(player_panel_, 12, 0);
+    lv_obj_set_style_bg_opa(player_panel_, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(player_panel_, 1, 0);
+    lv_obj_set_style_pad_all(player_panel_, 0, 0);
+    lv_obj_set_style_shadow_width(player_panel_, 14, 0);
+    lv_obj_set_style_shadow_offset_y(player_panel_, 3, 0);
+    lv_obj_set_style_shadow_opa(player_panel_, LV_OPA_30, 0);
+    lv_obj_set_style_shadow_color(player_panel_, lv_color_black(), 0);
+    lv_obj_remove_flag(player_panel_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(player_panel_, LV_OBJ_FLAG_HIDDEN);
+
+    player_title_label_ = lv_label_create(player_panel_);
+    lv_obj_set_style_text_font(player_title_label_, &font_noto_sans_basic_14_1, 0);
+    lv_obj_set_pos(player_title_label_, 12, 10);
+    lv_obj_set_size(player_title_label_, 238, 18);
+    lv_label_set_long_mode(player_title_label_, LV_LABEL_LONG_MODE_CLIP);
+    lv_label_set_text(player_title_label_, "microSD player");
+
+    player_close_button_ = make_icon_button(player_panel_, 28, MATERIAL_SYMBOLS_CLOSE,
+                                            OnPlayerCloseClicked, this, &player_close_icon_);
+    lv_obj_align(player_close_button_, LV_ALIGN_TOP_RIGHT, -6, 4);
+
+    player_time_label_ = lv_label_create(player_panel_);
+    lv_obj_set_style_text_font(player_time_label_, &font_noto_sans_basic_14_1, 0);
+    lv_obj_set_pos(player_time_label_, 12, 36);
+    lv_obj_set_size(player_time_label_, 110, 18);
+    lv_label_set_long_mode(player_time_label_, LV_LABEL_LONG_MODE_CLIP);
+    lv_label_set_text(player_time_label_, "--:-- / --:--");
+
+    player_state_label_ = lv_label_create(player_panel_);
+    lv_obj_set_style_text_font(player_state_label_, &font_noto_sans_basic_14_1, 0);
+    lv_obj_set_pos(player_state_label_, 118, 36);
+    lv_obj_set_size(player_state_label_, 170, 18);
+    lv_obj_set_style_text_align(player_state_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(player_state_label_, LV_LABEL_LONG_MODE_CLIP);
+    lv_label_set_text(player_state_label_, "stopped");
+
+    player_list_ = lv_obj_create(player_panel_);
+    lv_obj_set_pos(player_list_, 10, 60);
+    lv_obj_set_size(player_list_, 280, 86);
+    lv_obj_set_style_radius(player_list_, 8, 0);
+    lv_obj_set_style_bg_opa(player_list_, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(player_list_, 0, 0);
+    lv_obj_set_style_pad_all(player_list_, 2, 0);
+    lv_obj_set_style_pad_row(player_list_, 2, 0);
+    lv_obj_set_flex_flow(player_list_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scrollbar_mode(player_list_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scroll_dir(player_list_, LV_DIR_VER);
+
+    const int button_y = 150;
+    player_play_button_ = make_icon_button(player_panel_, 36, MATERIAL_SYMBOLS_PLAY_ARROW,
+                                           OnPlayerPlayPauseClicked, this, &player_play_icon_);
+    lv_obj_set_pos(player_play_button_, 54, button_y);
+    player_stop_button_ = make_icon_button(player_panel_, 36, MATERIAL_SYMBOLS_STOP,
+                                           OnPlayerStopClicked, this, &player_stop_icon_);
+    lv_obj_set_pos(player_stop_button_, 106, button_y);
+    player_next_button_ = make_icon_button(player_panel_, 36, MATERIAL_SYMBOLS_SKIP_NEXT,
+                                           OnPlayerNextClicked, this, &player_next_icon_);
+    lv_obj_set_pos(player_next_button_, 158, button_y);
+    player_mode_button_ =
+        make_icon_button(player_panel_, 36, "1", OnPlayerModeClicked, this, &player_mode_label_);
+    lv_obj_set_pos(player_mode_button_, 210, button_y);
+    if (player_mode_label_ != nullptr) {
+        lv_obj_set_style_text_font(player_mode_label_, &font_noto_sans_basic_14_1, 0);
+    }
+
+    ApplyThemeToPlayerUi();
+    RebuildPlayerList();
+}
+
+void Es3c28pDisplay::ApplyThemeToPlayerUi() {
+    auto* theme = static_cast<LvglTheme*>(current_theme_);
+    if (theme == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(this);
+
+    const lv_font_t* icon_font =
+        theme->icon_font() != nullptr ? theme->icon_font()->font() : nullptr;
+    if (icon_font != nullptr) {
+        for (lv_obj_t* label : {player_button_icon_, player_play_icon_, player_stop_icon_,
+                                player_next_icon_, player_close_icon_}) {
+            if (label != nullptr) {
+                lv_obj_set_style_text_font(label, icon_font, 0);
+            }
+        }
+    }
+    if (player_panel_ != nullptr) {
+        lv_obj_set_style_bg_color(player_panel_, theme->chat_background_color(), 0);
+        lv_obj_set_style_border_color(player_panel_, theme->border_color(), 0);
+    }
+    if (player_list_ != nullptr) {
+        lv_obj_set_style_bg_color(player_list_, theme->background_color(), 0);
+    }
+}
+
+void Es3c28pDisplay::SetPlayerCallbacks(std::function<void()> on_toggle_pause,
+                                        std::function<void()> on_stop,
+                                        std::function<void()> on_next,
+                                        std::function<void()> on_cycle_mode,
+                                        std::function<void()> on_refresh,
+                                        std::function<void(const std::string&)> on_play_file) {
+    DisplayLockGuard lock(this);
+    player_on_toggle_pause_ = std::move(on_toggle_pause);
+    player_on_stop_ = std::move(on_stop);
+    player_on_next_ = std::move(on_next);
+    player_on_cycle_mode_ = std::move(on_cycle_mode);
+    player_on_refresh_ = std::move(on_refresh);
+    player_on_play_file_ = std::move(on_play_file);
+}
+
+void Es3c28pDisplay::SetPlayerTracks(const std::vector<std::string>& tracks) {
+    DisplayLockGuard lock(this);
+    player_tracks_ = tracks;
+    RebuildPlayerList();
+}
+
+void Es3c28pDisplay::RebuildPlayerList() {
+    if (player_list_ == nullptr) {
+        return;
+    }
+    lv_obj_clean(player_list_);
+    if (player_tracks_.empty()) {
+        lv_obj_t* empty = lv_label_create(player_list_);
+        lv_label_set_text(empty, "no audio files");
+        return;
+    }
+    for (size_t i = 0; i < player_tracks_.size(); ++i) {
+        lv_obj_t* row = lv_obj_create(player_list_);
+        lv_obj_set_size(row, 274, 24);
+        lv_obj_set_style_radius(row, 6, 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_style_shadow_width(row, 0, 0);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_ext_click_area(row, 2);
+        lv_obj_set_user_data(row, reinterpret_cast<void*>(i));
+        lv_obj_add_event_cb(row, OnPlayerTrackClicked, LV_EVENT_CLICKED, this);
+
+        const std::string& path = player_tracks_[i];
+        std::string name = path;
+        const std::string prefix = "/sdcard/";
+        if (name.compare(0, prefix.size(), prefix) == 0) {
+            name = name.substr(prefix.size());
+        } else if (!name.empty() && name.front() == '/') {
+            name.erase(name.begin());
+        }
+        std::string fitted = FitPlayerText(name, 250);
+        lv_obj_t* label = lv_label_create(row);
+        lv_obj_set_style_text_font(label, &font_noto_sans_basic_14_1, 0);
+        lv_label_set_text(label, fitted.c_str());
+        lv_obj_set_size(label, 256, 18);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_CLIP);
+        lv_obj_align(label, LV_ALIGN_LEFT_MID, 6, 0);
+    }
+    lv_obj_scroll_to_y(player_list_, 0, LV_ANIM_OFF);
+}
+
+void Es3c28pDisplay::UpdatePlayerPanel() {
+    if (player_title_label_ == nullptr || player_time_label_ == nullptr ||
+        player_state_label_ == nullptr) {
+        return;
+    }
+
+    std::string name = player_status_.track;
+    const std::string sd_prefix = "/sdcard/";
+    if (name.compare(0, sd_prefix.size(), sd_prefix) == 0) {
+        name = name.substr(sd_prefix.size());
+    } else if (!name.empty() && name.front() == '/') {
+        name.erase(name.begin());
+    }
+    std::string title = name.empty() ? "microSD player" : FitPlayerText(name, 230);
+    lv_label_set_text(player_title_label_, title.c_str());
+
+    if (player_status_.playing || player_status_.paused || player_status_.duration_ms > 0) {
+        uint32_t pos_s = player_status_.position_ms / 1000;
+        uint32_t dur_s = player_status_.duration_ms / 1000;
+        char text[32];
+        snprintf(text, sizeof(text), "%u:%02u / %u:%02u", static_cast<unsigned>(pos_s / 60),
+                 static_cast<unsigned>(pos_s % 60), static_cast<unsigned>(dur_s / 60),
+                 static_cast<unsigned>(dur_s % 60));
+        lv_label_set_text(player_time_label_, text);
+    } else {
+        lv_label_set_text(player_time_label_, "--:-- / --:--");
+    }
+
+    std::string state_text = "stopped";
+    if (player_status_.error) {
+        state_text = player_status_.message.empty() ? "error" : player_status_.message;
+    } else if (player_status_.paused) {
+        state_text = "paused";
+    } else if (player_status_.playing) {
+        state_text = "playing";
+    }
+    std::string fitted_state = FitPlayerText(state_text, 160);
+    lv_label_set_text(player_state_label_, fitted_state.c_str());
+
+    if (player_play_icon_ != nullptr) {
+        lv_label_set_text(player_play_icon_, (player_status_.playing && !player_status_.paused)
+                                                 ? MATERIAL_SYMBOLS_PAUSE
+                                                 : MATERIAL_SYMBOLS_PLAY_ARROW);
+    }
+    if (player_mode_label_ != nullptr) {
+        lv_label_set_text(player_mode_label_, player_status_.mode_label.empty()
+                                                  ? "1"
+                                                  : player_status_.mode_label.c_str());
+    }
+}
+
+void Es3c28pDisplay::NotePlayerPanelActivity() {
+    player_panel_last_activity_us_.store(esp_timer_get_time());
+}
+
+void Es3c28pDisplay::SetPlayerStatus(const PlayerUiStatus& status) {
+    DisplayLockGuard lock(this);
+    player_status_ = status;
+    UpdatePlayerPanel();
+}
+
+void Es3c28pDisplay::SetPlayerPanelVisible(bool visible) {
+    if (player_panel_ == nullptr) {
+        return;
+    }
+    bool opened = false;
+    {
+        DisplayLockGuard lock(this);
+        if (visible) {
+            if (volume_panel_ != nullptr && !lv_obj_has_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_add_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN);
+            }
+            lv_obj_remove_flag(player_panel_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(player_panel_);
+            if (player_button_ != nullptr) {
+                lv_obj_move_foreground(player_button_);
+            }
+            NotePlayerPanelActivity();
+            opened = true;
+        } else {
+            lv_obj_add_flag(player_panel_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    UpdateWeatherVisibility();
+    ESP_LOGI(TAG, "Player panel %s", visible ? "opened" : "closed");
+    if (opened && player_on_refresh_) {
+        player_on_refresh_();
+    }
+}
+
+void Es3c28pDisplay::TogglePlayerPanel() {
+    if (player_panel_ == nullptr) {
+        return;
+    }
+    SetPlayerPanelVisible(lv_obj_has_flag(player_panel_, LV_OBJ_FLAG_HIDDEN));
+}
+
 void Es3c28pDisplay::ApplyThemeToVolumeUi() {
     auto* theme = static_cast<LvglTheme*>(current_theme_);
     if (theme == nullptr) {
@@ -616,6 +948,7 @@ void Es3c28pDisplay::SetTheme(Theme* theme) {
     LcdDisplay::SetTheme(theme);
     ApplyThemeToVolumeUi();
     ApplyThemeToWeatherUi();
+    ApplyThemeToPlayerUi();
     {
         DisplayLockGuard lock(this);
         PositionBelowTopBar(notification_label_);
@@ -704,6 +1037,9 @@ void Es3c28pDisplay::SetVolumePanelVisible(bool visible) {
     {
         DisplayLockGuard lock(this);
         if (visible) {
+            if (player_panel_ != nullptr && !lv_obj_has_flag(player_panel_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_add_flag(player_panel_, LV_OBJ_FLAG_HIDDEN);
+            }
             lv_obj_remove_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(volume_panel_);
         } else {
@@ -802,7 +1138,13 @@ bool Es3c28pDisplay::IsPointInVolumeUi(const lv_point_t& point) const {
     if (IsPointInObj(volume_button_, point, 10)) {
         return true;
     }
-    return IsPointInObj(volume_panel_, point, 0);
+    if (IsPointInObj(player_button_, point, 8)) {
+        return true;
+    }
+    if (IsPointInObj(volume_panel_, point, 0)) {
+        return true;
+    }
+    return IsPointInObj(player_panel_, point, 0);
 }
 
 void Es3c28pDisplay::HandleShortClick(lv_indev_t* indev) {
@@ -816,6 +1158,9 @@ void Es3c28pDisplay::HandleShortClick(lv_indev_t* indev) {
     // Taps on the volume button/panel belong to those widgets, never to the
     // chat tap recognizer.
     if (IsPointInVolumeUi(point)) {
+        if (player_panel_ != nullptr && !lv_obj_has_flag(player_panel_, LV_OBJ_FLAG_HIDDEN)) {
+            NotePlayerPanelActivity();
+        }
         CancelPendingTap();
         return;
     }
@@ -833,6 +1178,13 @@ void Es3c28pDisplay::HandleShortClick(lv_indev_t* indev) {
         SetVolumePanelVisible(false);
         suppress_taps_until_us_ = now_us + kTapSuppressAfterPanelCloseUs;
         ESP_LOGI(TAG, "Tap outside volume panel: panel closed");
+        lv_indev_stop_processing(indev);
+        return;
+    }
+    if (player_panel_ != nullptr && !lv_obj_has_flag(player_panel_, LV_OBJ_FLAG_HIDDEN)) {
+        SetPlayerPanelVisible(false);
+        suppress_taps_until_us_ = now_us + kTapSuppressAfterPanelCloseUs;
+        ESP_LOGI(TAG, "Tap outside player panel: panel closed");
         lv_indev_stop_processing(indev);
         return;
     }
@@ -977,6 +1329,101 @@ void Es3c28pDisplay::OnVolumeSliderReleased(lv_event_t* event) {
     self->ApplyPendingVolume();
 }
 
+void Es3c28pDisplay::OnPlayerButtonClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->CancelPendingTap();
+    self->TogglePlayerPanel();
+}
+
+void Es3c28pDisplay::OnPlayerCloseClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->SetPlayerPanelVisible(false);
+}
+
+void Es3c28pDisplay::OnPlayerPlayPauseClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->CancelPendingTap();
+    self->NotePlayerPanelActivity();
+    ESP_LOGI(TAG, "Player play/pause clicked");
+    if (self->player_on_toggle_pause_) {
+        self->player_on_toggle_pause_();
+    }
+}
+
+void Es3c28pDisplay::OnPlayerStopClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->CancelPendingTap();
+    self->NotePlayerPanelActivity();
+    ESP_LOGI(TAG, "Player stop clicked");
+    if (self->player_on_stop_) {
+        self->player_on_stop_();
+    }
+}
+
+void Es3c28pDisplay::OnPlayerNextClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->CancelPendingTap();
+    self->NotePlayerPanelActivity();
+    ESP_LOGI(TAG, "Player next clicked");
+    if (self->player_on_next_) {
+        self->player_on_next_();
+    }
+}
+
+void Es3c28pDisplay::OnPlayerModeClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->CancelPendingTap();
+    self->NotePlayerPanelActivity();
+    ESP_LOGI(TAG, "Player mode clicked");
+    if (self->player_on_cycle_mode_) {
+        self->player_on_cycle_mode_();
+    }
+}
+
+void Es3c28pDisplay::OnIndevPressed(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr || self->player_panel_ == nullptr ||
+        lv_obj_has_flag(self->player_panel_, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    self->NotePlayerPanelActivity();
+}
+
+void Es3c28pDisplay::OnPlayerTrackClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(event));
+    size_t index = reinterpret_cast<uintptr_t>(lv_obj_get_user_data(row));
+    if (index >= self->player_tracks_.size()) {
+        return;
+    }
+    self->CancelPendingTap();
+    self->NotePlayerPanelActivity();
+    if (self->player_on_play_file_) {
+        self->player_on_play_file_(self->player_tracks_[index]);
+    }
+}
+
 void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
     LvglDisplay::UpdateStatusBar(update_all);
 
@@ -988,7 +1435,7 @@ void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
         // temperature text stays at its original height.
         DisplayLockGuard lock(this);
         if (temperature_label_ != nullptr && network_label_ != nullptr) {
-            lv_obj_align_to(temperature_label_, network_label_, LV_ALIGN_OUT_RIGHT_MID, 4, 4);
+            lv_obj_align_to(temperature_label_, network_label_, LV_ALIGN_OUT_RIGHT_MID, 5, 4);
         }
         // Keep the top-bar status slot free during startup UI states (the
         // notification timer in the base class unhides status_label_ when a
@@ -1001,6 +1448,21 @@ void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
                    !lv_obj_has_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_add_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN);
         }
+    }
+
+    // Auto-hide the player panel after 2 minutes without interaction so the
+    // idle screen (weather forecast) is visible again; playback continues.
+    bool hide_player_panel = false;
+    if (player_panel_ != nullptr && !lv_obj_has_flag(player_panel_, LV_OBJ_FLAG_HIDDEN) &&
+        Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        int64_t last = player_panel_last_activity_us_.load();
+        if (last == 0 || esp_timer_get_time() - last >= kPlayerPanelIdleTimeoutUs) {
+            hide_player_panel = true;
+        }
+    }
+    if (hide_player_panel) {
+        ESP_LOGI(TAG, "Player panel auto-hidden after inactivity");
+        SetPlayerPanelVisible(false);
     }
 
     // Pick up volume changes made by voice/MCP tools, and keep the top-bar

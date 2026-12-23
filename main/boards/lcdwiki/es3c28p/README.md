@@ -108,6 +108,87 @@ Limitation: stock `AudioCodec::Start()` clamps a persisted volume of 0 to 10 at
 boot, so a mute state is not preserved across reboot (use the slider value,
 e.g. 1–100, or mute again after boot).
 
+## microSD audio playback (Stage 5)
+
+- `SdCard` (`sd_card.h/.cc`) now owns a recursive mutex around mount/unmount and
+  file access, lists directories (`ListDir`, recursive `ListAudioFiles` and
+  `ListDirs` for `.wav`/`.mp3` up to 2 folder levels below `/sdcard`, up to 64
+  entries) and raises FATFS `max_files` to 8. The hot-remount task asks the
+  player to stop and waits for its file to close before unmounting, then
+  notifies the player after auto-mounting.
+- `AudioService` (`audio_service.h/.cc`) has a `LocalPcmSource` interface
+  consumed by the existing output task (20 ms chunks, 24 kHz mono). Starting a
+  local source clears server/Opus queues and resets the decoder; incoming
+  server audio, `PlaySound()`, `ResetDecoder()`, `Stop()` and leaving idle via
+  `Application::HandleStateChangedEvent()` interrupt the local source and invoke
+  the board's callback so the player stops. The output task is still the only
+  code that writes to the codec.
+- `SdAudioPlayer` (`sd_audio_player.h/.cc`) runs a dedicated `sd_player` task
+  (8 KB stack) with an 8-entry command queue (`play`, `pause`, `resume`,
+  `toggle pause`, `stop`, `next`, `refresh`, `card removed`). It supports:
+  - WAV PCM16 with 16/24 kHz (and other 8–48 kHz) mono/stereo, stereo mixed to
+    mono and resampled to the 24 kHz codec output with `esp_ae_rate_cvt`;
+  - MP3 via `esp_audio_simple_dec` (ID3v2 tag skipped, 44.1/48 kHz decoded,
+    stereo mixed and resampled to 24 kHz);
+  - a 1-second PCM ring buffer in PSRAM (falls back to internal RAM) with a
+    0.3 s prebuffer; `ReadPcm()` only copies from this ring, never touches SD;
+  - duration/progress/state reporting and error handling for missing/corrupt
+    files, empty playlists and removed cards. A `TogglePause` command decides
+    from the player's own state (`Playing→Paused`, `Paused→Playing`,
+    `Stopped/Error→play last selected track`) so the screen button cannot
+    desync from actual playback; `Stop` always runs idempotent cleanup;
+  - playback modes: `single` (stop after the current file), `sequential` (play
+    all audio files in the SD folder in alphabetical order, auto-advancing at
+    end of file) and `random` (pick a random file from all audio files on the
+    SD card and continue with random auto-advance). Folders are supported up to
+    2 levels deep; a playback context (`playlist_`) is built from a selected
+    folder (`play_all(folder)` / `play_random(folder)`) or from all files.
+    Playback requests made during a voice dialog (`listening`/`speaking`) are
+    queued and start automatically when the device returns to idle.
+- Board (`es3c28p.cc`) starts the player, wires status/track callbacks through
+  `Application::Schedule()` into the display, registers MCP tools
+  `self.sd.list_files`, `self.sd.play` (`file` optional), `self.sd.pause`,
+  `self.sd.resume`, `self.sd.stop`, `self.sd.next`, `self.sd.status`,
+  `self.sd.set_mode` (`single`/`sequential`/`random`), `self.sd.play_all`
+  (optional `folder`) and `self.sd.play_random` (optional `folder`); tool
+  callbacks only enqueue commands. `self.sd.list_files` returns `files` as
+  relative paths (e.g. `Rock/song.mp3`) and `folders` up to depth 2; `play`
+  accepts relative paths. Wires the AudioService interrupt callback.
+- Display (`es3c28p_display.h/.cc`) adds a top-bar music-note button between
+  battery and volume (battery shifted left) and a modal player panel (300x194,
+  below the top bar) with track title, elapsed/total time, state, scrollable
+  audio-file list, play/pause, stop, next, mode (cycles `1`/`ALL`/`RND`) and
+  close buttons. Player panel text uses the compact 14 px Noto Sans basic font
+  with width-based ellipsis for long names. The panel and volume panel are
+  mutually exclusive, hide the weather card, ignore chat tap recognition
+  inside the panel, close on outside tap, close when leaving idle and auto-hide
+  after 2 minutes without interaction (playback continues, weather returns).
+  The top-bar clock/status slot is shifted 16 px left and the CPU temperature
+  label 1 px right per design review. The audio list shows relative paths
+  (`Folder/file.mp3`) so files in subfolders are selectable from the panel.
+
+Folder scan verified with temporary folders `/sdcard/tf_a`, `tf_a/tf_b`,
+`tf_a/tf_b/tf_c`: `ListAudioFiles` found the 3 files in root/level-1/level-2
+and skipped the level-3 file; `play_all("tf_a")` auto-advanced
+`tf_a/a1.wav -> tf_a/a2.wav -> tf_a/tf_b/b1.wav` then stopped; explicit
+`play("tf_a/tf_b/b1.wav")` worked; temporary files/folders were removed.
+
+Verified on hardware: temporary WAV fixtures (16 kHz mono, 24 kHz stereo,
+16 kHz stereo) and `scream_in_life.mp3` (9.35 MB, 44.1 kHz, ID3v2) played with
+correct format/resampling; pause/resume/toggle (including pause then resume of
+the same track from the same position), stop, next, mode cycling and
+missing-file error/replay after error work; voice/MCP playback requested during
+a dialog is queued and starts automatically after returning to idle; the
+assistant lists files and folders via `self.sd.list_files`; simulated
+`SD card removed` stops playback with an error and
+`AudioService::InterruptLocalPcmSource()` stops the player; the player task
+reduces free SRAM to roughly 98–107 KB while active but stays stable across
+repeated tracks, with no panics/asserts. Temporary test WAV files were removed
+from the card by a cleanup build; the final build was re-flashed and verified
+at boot. Starting with Stage 5, folder scans were verified with temporary
+folders (removed afterwards); a real user folder layout and physical card
+extraction / wake-word interruption remain to be checked on the card.
+
 ## Saint Petersburg weather on the idle screen (Stage 4)
 
 `WeatherService` (`weather_service.h/.cc`) runs a dedicated FreeRTOS task

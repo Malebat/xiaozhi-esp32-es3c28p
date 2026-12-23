@@ -1040,6 +1040,12 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    // Local SD playback is only allowed while idle: any transition out of idle
+    // (wake word, tap/BOOT, listening, TTS/PlaySound, OTA, Wi-Fi config) stops it
+    // and tells the board player to close its file via the interrupt callback.
+    if (new_state != kDeviceStateIdle) {
+        audio_service_.InterruptLocalPcmSource();
+    }
     clock_ticks_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.

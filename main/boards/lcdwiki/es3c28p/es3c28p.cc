@@ -7,9 +7,13 @@
 #include "display/lcd_display.h"
 #include "es3c28p_display.h"
 #include "es3c28p_led.h"
+#include "mcp_server.h"
+#include "sd_audio_player.h"
 #include "sd_card.h"
 #include "weather_service.h"
 #include "wifi_board.h"
+
+#include <cJSON.h>
 
 #include <driver/i2c_master.h>
 #include <driver/spi_common.h>
@@ -75,6 +79,7 @@ private:
     Es3c28pDisplay* display_ = nullptr;
     SdCard sd_card_;
     WeatherService weather_service_;
+    SdAudioPlayer sd_player_;
     AdcBatteryMonitor adc_battery_monitor_;
     temperature_sensor_handle_t temp_sensor_ = nullptr;
 
@@ -250,12 +255,17 @@ private:
                     if (board->sd_card_.IsMounted()) {
                         if (!board->sd_card_.CheckPresent()) {
                             ESP_LOGW(TAG, "SD card removed");
+                            board->sd_player_.NotifyCardRemoved();
+                            for (int i = 0; i < 50 && board->sd_player_.IsBusy(); ++i) {
+                                vTaskDelay(pdMS_TO_TICKS(10));
+                            }
                             board->sd_card_.Unmount();
                         }
                     } else {
                         esp_err_t mount_ret = board->sd_card_.Mount(SDCARD_MOUNT_POINT);
                         if (mount_ret == ESP_OK) {
                             ESP_LOGI(TAG, "SD card auto-mounted");
+                            board->sd_player_.NotifyCardInserted();
                         }
                     }
                 }
@@ -271,6 +281,7 @@ public:
         : boot_button_(BOOT_BUTTON_GPIO),
           sd_card_(SDCARD_CLK_PIN, SDCARD_CMD_PIN, SDCARD_D0_PIN, SDCARD_D1_PIN, SDCARD_D2_PIN,
                    SDCARD_D3_PIN),
+          sd_player_(sd_card_, Application::GetInstance().GetAudioService()),
           adc_battery_monitor_(BATTERY_ADC_UNIT, BATTERY_ADC_CHANNEL, BATTERY_UPPER_RESISTOR,
                                BATTERY_LOWER_RESISTOR) {
         InitializeI2c();
@@ -308,6 +319,181 @@ public:
                 }
             });
         });
+
+        InitializePlayer();
+        InitializeTools();
+
+    }
+
+    void InitializePlayer() {
+        sd_player_.SetTracksCallback([this](const std::vector<std::string>& tracks) {
+            Application::GetInstance().Schedule([this, tracks]() {
+                if (display_ != nullptr) {
+                    display_->SetPlayerTracks(tracks);
+                }
+            });
+        });
+        sd_player_.SetStatusCallback([this](const SdPlayerStatus& status) {
+            PlayerUiStatus ui;
+            ui.playing = status.state == SdPlayerStatus::State::Playing ||
+                         status.state == SdPlayerStatus::State::Paused;
+            ui.paused = status.state == SdPlayerStatus::State::Paused;
+            ui.error = status.state == SdPlayerStatus::State::Error;
+            ui.track = status.current_file;
+            ui.message = status.error;
+            ui.mode_label = SdAudioPlayer::ModeLabel(status.mode);
+            ui.position_ms = status.position_ms;
+            ui.duration_ms = status.duration_ms;
+            Application::GetInstance().Schedule([this, ui]() {
+                if (display_ != nullptr) {
+                    display_->SetPlayerStatus(ui);
+                }
+            });
+        });
+        sd_player_.Start();
+        Application::GetInstance().GetAudioService().SetLocalSourceInterruptCallback(
+            [this]() { sd_player_.NotifyAudioInterrupted(); });
+
+        if (display_ != nullptr) {
+            display_->SetPlayerCallbacks(
+                [this]() { sd_player_.PostTogglePause(); }, [this]() { sd_player_.PostStop(); },
+                [this]() { sd_player_.PostNext(); }, [this]() { sd_player_.PostCycleMode(); },
+                [this]() { sd_player_.PostRefresh(); },
+                [this](const std::string& path) { sd_player_.PostPlay(path); });
+        }
+    }
+
+    std::string PlayerStatusJson() {
+        SdPlayerStatus status = sd_player_.GetStatus();
+        auto tracks = sd_player_.GetTracks();
+        const char* state = "stopped";
+        switch (status.state) {
+            case SdPlayerStatus::State::Playing:
+                state = "playing";
+                break;
+            case SdPlayerStatus::State::Paused:
+                state = "paused";
+                break;
+            case SdPlayerStatus::State::Error:
+                state = "error";
+                break;
+            default:
+                state = "stopped";
+                break;
+        }
+
+        cJSON* root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "state", state);
+        cJSON_AddStringToObject(root, "mode", SdAudioPlayer::ModeName(status.mode));
+        cJSON_AddStringToObject(root, "current_file",
+                                SdAudioPlayer::RelativeName(status.current_file).c_str());
+        cJSON_AddNumberToObject(root, "current_index", status.current_index);
+        cJSON_AddNumberToObject(root, "track_count", status.track_count);
+        cJSON_AddNumberToObject(root, "position_ms", status.position_ms);
+        cJSON_AddNumberToObject(root, "duration_ms", status.duration_ms);
+        cJSON_AddStringToObject(root, "error", status.error.c_str());
+        cJSON* list = cJSON_CreateArray();
+        for (const auto& track : tracks) {
+            cJSON_AddItemToArray(list,
+                                 cJSON_CreateString(SdAudioPlayer::RelativeName(track).c_str()));
+        }
+        cJSON_AddItemToObject(root, "files", list);
+        cJSON* folders = cJSON_CreateArray();
+        for (const auto& dir : sd_card_.ListDirs(SDCARD_MOUNT_POINT, 64)) {
+            cJSON_AddItemToArray(folders,
+                                 cJSON_CreateString(SdAudioPlayer::RelativeName(dir).c_str()));
+        }
+        cJSON_AddItemToObject(root, "folders", folders);
+        char* printed = cJSON_PrintUnformatted(root);
+        std::string result(printed != nullptr ? printed : "{}");
+        cJSON_free(printed);
+        cJSON_Delete(root);
+        return result;
+    }
+
+    void InitializeTools() {
+        auto& mcp = McpServer::GetInstance();
+        mcp.AddTool(
+            "self.sd.list_files",
+            "List audio files (WAV/MP3) and folders on the device's microSD card (folders up to "
+            "2 levels deep) and return the current player state. File names are relative paths "
+            "like `Rock/song.mp3`.",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue { return PlayerStatusJson(); });
+        mcp.AddTool(
+            "self.sd.play",
+            "Play an audio file from the microSD card through the speaker. Only works while the "
+            "device is idle. `file` is a file name or relative path from self.sd.list_files (for "
+            "example `scream_in_life.mp3` or `Rock/song.mp3`); if omitted, plays the last/first "
+            "audio file.",
+            PropertyList({Property("file", kPropertyTypeString, "")}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                sd_player_.PostPlay(properties["file"].value<std::string>());
+                return true;
+            });
+        mcp.AddTool("self.sd.pause", "Pause microSD audio playback.", PropertyList(),
+                    [this](const PropertyList&) -> ReturnValue {
+                        sd_player_.PostPause();
+                        return true;
+                    });
+        mcp.AddTool("self.sd.resume", "Resume paused microSD audio playback.", PropertyList(),
+                    [this](const PropertyList&) -> ReturnValue {
+                        sd_player_.PostResume();
+                        return true;
+                    });
+        mcp.AddTool("self.sd.stop", "Stop microSD audio playback.", PropertyList(),
+                    [this](const PropertyList&) -> ReturnValue {
+                        sd_player_.PostStop();
+                        return true;
+                    });
+        mcp.AddTool("self.sd.next", "Skip to the next audio file on the microSD card.",
+                    PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                        sd_player_.PostNext();
+                        return true;
+                    });
+        mcp.AddTool("self.sd.status", "Get microSD audio player status and progress.",
+                    PropertyList(),
+                    [this](const PropertyList&) -> ReturnValue { return PlayerStatusJson(); });
+        mcp.AddTool(
+            "self.sd.set_mode",
+            "Set microSD playback mode: `single` (stop after the current file), `sequential` "
+            "(play all files in the folder in alphabetical order), or `random` (play random "
+            "files from all audio files on the SD card).",
+            PropertyList({Property("mode", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                std::string mode = properties["mode"].value<std::string>();
+                if (mode == "single") {
+                    sd_player_.PostSetMode(SdPlaybackMode::Single);
+                } else if (mode == "sequential" || mode == "all") {
+                    sd_player_.PostSetMode(SdPlaybackMode::Sequential);
+                } else if (mode == "random" || mode == "shuffle") {
+                    sd_player_.PostSetMode(SdPlaybackMode::Random);
+                } else {
+                    return std::unexpected(
+                        std::string("mode must be single, sequential or random"));
+                }
+                return true;
+            });
+        mcp.AddTool(
+            "self.sd.play_all",
+            "Play all audio files in alphabetical order (sequential mode), including files in "
+            "subfolders up to 2 levels deep. If `folder` is given (e.g. `Rock` or `Rock/90s`), "
+            "only files inside that folder are played. Starts as soon as the device is idle.",
+            PropertyList({Property("folder", kPropertyTypeString, "")}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                sd_player_.PostPlayAll(properties["folder"].value<std::string>());
+                return true;
+            });
+        mcp.AddTool(
+            "self.sd.play_random",
+            "Play a random audio file from all audio files on the microSD card (random mode), "
+            "including files in subfolders up to 2 levels deep. If `folder` is given, picks a "
+            "random file inside that folder. Starts as soon as the device is idle.",
+            PropertyList({Property("folder", kPropertyTypeString, "")}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                sd_player_.PostPlayRandom(properties["folder"].value<std::string>());
+                return true;
+            });
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -345,6 +531,7 @@ public:
     }
 
     void LogEvent(const std::string& key, const std::string& message) override {
+        std::lock_guard<std::recursive_mutex> sd_lock(sd_card_.Mutex());
         if (!sd_card_.IsMounted()) {
             return;
         }

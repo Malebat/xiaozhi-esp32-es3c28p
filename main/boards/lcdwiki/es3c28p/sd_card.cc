@@ -3,12 +3,97 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+
 #include <driver/sdmmc_host.h>
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
 
 #define TAG "Es3c28pSdCard"
+
+namespace {
+std::string ToLower(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+constexpr int kMaxSdFolderDepth = 2;
+
+std::string JoinPath(const std::string& dir, const std::string& name) {
+    if (dir.empty()) {
+        return name;
+    }
+    if (dir.back() == '/') {
+        return dir + name;
+    }
+    return dir + "/" + name;
+}
+
+bool SkipEntry(const std::string& name) {
+    return name == "." || name == ".." || name == "System Volume Information";
+}
+
+void CollectAudioFiles(const std::string& dir, int depth, size_t max_entries,
+                       std::vector<std::string>& out) {
+    if (out.size() >= max_entries) {
+        return;
+    }
+    DIR* handle = opendir(dir.c_str());
+    if (handle == nullptr) {
+        return;
+    }
+    struct dirent* item = nullptr;
+    while ((item = readdir(handle)) != nullptr && out.size() < max_entries) {
+        std::string name = item->d_name;
+        if (SkipEntry(name)) {
+            continue;
+        }
+        std::string full = JoinPath(dir, name);
+        struct stat st = {};
+        if (stat(full.c_str(), &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < kMaxSdFolderDepth) {
+                CollectAudioFiles(full, depth + 1, max_entries, out);
+            }
+        } else if (SdCard::HasAudioExtension(name)) {
+            out.push_back(full);
+        }
+    }
+    closedir(handle);
+}
+
+void CollectDirs(const std::string& dir, int depth, size_t max_entries,
+                 std::vector<std::string>& out) {
+    if (depth >= kMaxSdFolderDepth || out.size() >= max_entries) {
+        return;
+    }
+    DIR* handle = opendir(dir.c_str());
+    if (handle == nullptr) {
+        return;
+    }
+    struct dirent* item = nullptr;
+    while ((item = readdir(handle)) != nullptr && out.size() < max_entries) {
+        std::string name = item->d_name;
+        if (SkipEntry(name)) {
+            continue;
+        }
+        std::string full = JoinPath(dir, name);
+        struct stat st = {};
+        if (stat(full.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+            continue;
+        }
+        out.push_back(full);
+        CollectDirs(full, depth + 1, max_entries, out);
+    }
+    closedir(handle);
+}
+}  // namespace
 
 SdCard::SdCard(gpio_num_t clk, gpio_num_t cmd, gpio_num_t d0, gpio_num_t d1, gpio_num_t d2,
                gpio_num_t d3)
@@ -17,6 +102,7 @@ SdCard::SdCard(gpio_num_t clk, gpio_num_t cmd, gpio_num_t d0, gpio_num_t d1, gpi
 SdCard::~SdCard() { Unmount(); }
 
 esp_err_t SdCard::Mount(const std::string& mount_point) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (mounted_) {
         return ESP_OK;
     }
@@ -25,7 +111,7 @@ esp_err_t SdCard::Mount(const std::string& mount_point) {
 
     esp_vfs_fat_sdmmc_mount_config_t mount_config = {};
     mount_config.format_if_mount_failed = false;
-    mount_config.max_files = 5;
+    mount_config.max_files = 8;
     mount_config.allocation_unit_size = 16 * 1024;
 
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
@@ -90,6 +176,7 @@ esp_err_t SdCard::Mount(const std::string& mount_point) {
 }
 
 bool SdCard::CheckPresent() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!mounted_ || card_ == nullptr) {
         return false;
     }
@@ -97,6 +184,7 @@ bool SdCard::CheckPresent() {
 }
 
 esp_err_t SdCard::Unmount() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!mounted_) {
         return ESP_OK;
     }
@@ -117,4 +205,94 @@ esp_err_t SdCard::Unmount() {
 
     ESP_LOGI(TAG, "SD card unmounted");
     return ESP_OK;
+}
+
+bool SdCard::IsMounted() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return mounted_;
+}
+
+bool SdCard::HasAudioExtension(const std::string& name) {
+    std::string lower = ToLower(name);
+    auto ends_with = [&lower](const char* suffix) {
+        size_t len = strlen(suffix);
+        return lower.size() >= len && lower.compare(lower.size() - len, len, suffix) == 0;
+    };
+    return ends_with(".wav") || ends_with(".mp3");
+}
+
+std::vector<SdFileEntry> SdCard::ListDir(const std::string& path, bool audio_only,
+                                         size_t max_entries) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::vector<SdFileEntry> entries;
+    if (!mounted_) {
+        return entries;
+    }
+
+    DIR* dir = opendir(path.c_str());
+    if (dir == nullptr) {
+        return entries;
+    }
+
+    struct dirent* item = nullptr;
+    while ((item = readdir(dir)) != nullptr && entries.size() < max_entries) {
+        std::string name = item->d_name;
+        if (name == "." || name == ".." || name == "System Volume Information") {
+            continue;
+        }
+
+        std::string full_path = path;
+        if (!full_path.empty() && full_path.back() != '/') {
+            full_path.push_back('/');
+        }
+        full_path += name;
+
+        struct stat st = {};
+        if (stat(full_path.c_str(), &st) != 0) {
+            continue;
+        }
+        bool is_dir = S_ISDIR(st.st_mode);
+        if (audio_only && (is_dir || !HasAudioExtension(name))) {
+            continue;
+        }
+
+        SdFileEntry entry;
+        entry.name = name;
+        entry.is_dir = is_dir;
+        entry.size = is_dir ? 0 : static_cast<uint32_t>(st.st_size);
+        entries.push_back(std::move(entry));
+    }
+    closedir(dir);
+
+    std::sort(entries.begin(), entries.end(), [](const SdFileEntry& a, const SdFileEntry& b) {
+        if (a.is_dir != b.is_dir) {
+            return a.is_dir > b.is_dir;
+        }
+        return ToLower(a.name) < ToLower(b.name);
+    });
+    return entries;
+}
+
+std::vector<std::string> SdCard::ListAudioFiles(const std::string& path, size_t max_entries) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::vector<std::string> files;
+    if (!mounted_) {
+        return files;
+    }
+    CollectAudioFiles(path, 0, max_entries, files);
+    std::sort(files.begin(), files.end(),
+              [](const std::string& a, const std::string& b) { return ToLower(a) < ToLower(b); });
+    return files;
+}
+
+std::vector<std::string> SdCard::ListDirs(const std::string& path, size_t max_entries) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::vector<std::string> dirs;
+    if (!mounted_) {
+        return dirs;
+    }
+    CollectDirs(path, 0, max_entries, dirs);
+    std::sort(dirs.begin(), dirs.end(),
+              [](const std::string& a, const std::string& b) { return ToLower(a) < ToLower(b); });
+    return dirs;
 }

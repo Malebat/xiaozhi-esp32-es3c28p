@@ -111,6 +111,16 @@ struct DebugStatistics {
     uint32_t encode_drop_count = 0;
 };
 
+// A local PCM stream (e.g. microSD playback) consumed by the existing audio
+// output task. ReadPcm() must only copy from an in-memory buffer and never
+// block on storage I/O: return >0 samples copied, 0 if temporarily unavailable
+// (paused/underrun), or <0 when the stream has ended.
+class LocalPcmSource {
+public:
+    virtual ~LocalPcmSource() = default;
+    virtual int ReadPcm(int16_t* buffer, size_t samples) = 0;
+};
+
 class AudioService {
 public:
     AudioService();
@@ -149,6 +159,15 @@ public:
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
+
+    // Local PCM playback is mutually exclusive with server/Opus playback and
+    // PlaySound(): starting it clears the server queues; incoming server audio
+    // or ResetDecoder()/Stop()/InterruptLocalPcmSource() drops the local source.
+    void StartLocalPcmSource(LocalPcmSource* source);
+    void StopLocalPcmSource();
+    void InterruptLocalPcmSource();
+    void SetLocalSourceInterruptCallback(std::function<void()> callback);
+    bool HasLocalPcmSource();
 
 private:
     AudioCodec* codec_ = nullptr;
@@ -196,6 +215,8 @@ private:
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
     uint32_t playback_generation_ = 0;
+    LocalPcmSource* local_source_ = nullptr;
+    std::function<void()> local_source_interrupt_cb_;
     // For server AEC
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 
@@ -222,6 +243,7 @@ private:
     void CheckAndUpdateAudioPowerState();
     bool IsPlaybackDrainedLocked() const;
     bool MarkPlaybackDrainedLocked();
+    std::function<void()> DropLocalSourceLocked();
 };
 
 #endif
