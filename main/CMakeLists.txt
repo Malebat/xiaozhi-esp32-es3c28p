@@ -172,6 +172,11 @@ elseif(CONFIG_BOARD_TYPE_LICHUANG_DEV_S3)
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
     set(BUILTIN_ICON_FONT font_material_symbols_20_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_128)
+elseif(CONFIG_BOARD_TYPE_LCDWIKI_ES3C28P)
+    set(BOARD_DIR "lcdwiki/es3c28p")
+    set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
+    set(BUILTIN_ICON_FONT font_material_symbols_20_4)
+    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_128)
 elseif(CONFIG_BOARD_TYPE_QUANDONG_S3_DEV_2_8_LCD)
     set(BOARD_DIR "quandong/esp32-s3-spi-2.8")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
@@ -1201,6 +1206,13 @@ if(CONFIG_BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD)
 endif()
 # 九川 ESP32-S3 板载 TF 卡走 SDMMC 1-bit 模式
 if(CONFIG_BOARD_TYPE_JIUCHUAN)
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA
+        esp_driver_sdmmc
+        sdmmc
+    )
+endif()
+# LCDWiki ES3C28P uses onboard microSD over SDMMC 4-bit
+if(CONFIG_BOARD_TYPE_LCDWIKI_ES3C28P)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA
         esp_driver_sdmmc
         sdmmc
