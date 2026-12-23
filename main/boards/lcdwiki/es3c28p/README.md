@@ -60,6 +60,54 @@ via the server tool `self.get_device_status`: the returned JSON contains
 audio/screen fields; during a ~50 s dialog the reading rose from 35 °C idle to
 42–45 °C and fell back to 36 °C after idle.
 
+## Touch UX: messenger style, backlight, volume (Stage 3)
+
+`config.json` enables `CONFIG_USE_WECHAT_MESSAGE_STYLE=y`, so chat messages are
+rendered as user/assistant/system bubbles in a scrollable chat area. The stock
+WeChat layout centres the assistant emotion image over the bubbles, which
+covers the text on 320x240; `Es3c28pDisplay::SetEmotion()` suppresses that
+overlay (the emotion objects stay allocated and hidden so `SetTheme` and
+`ShowEmotion` never touch deleted widgets).
+
+`Es3c28pDisplay` adds touch and audio controls on top of the stock UI:
+
+- **Single tap** anywhere outside the volume controls waits for a 350 ms window
+  and then calls `Application::ToggleChatState()`; **double tap** within the
+  window toggles the backlight and does not start a dialog. Taps are detected
+  from the LVGL pointer device's `LV_EVENT_SHORT_CLICKED`, so a scroll/drag or a
+  long press is not counted as a tap.
+- **Backlight toggle** calls `Backlight::SetBrightness(0)` (non-permanent, NVS
+  is not overwritten with 0) and restores the remembered brightness saved from
+  the `display`/`brightness` setting (default 75), falling back to the current
+  brightness. Touch remains active while the backlight is off. A brightness
+  change made externally (voice / MCP) is reconciled by `UpdateStatusBar()`.
+- **Volume button** (speaker glyph) is a screen-level widget in the top-right
+  corner, aligned at `LV_ALIGN_TOP_RIGHT, -7, 3`, so the full-width status bar
+  does not swallow its taps; the battery percentage is shifted left by 33 px
+  to leave room for it. Tapping it opens/closes a bottom panel with the current
+  percentage, a close button, a mute toggle and a 0–100 slider.
+- **Slider/mute** call `AudioCodec::SetOutputVolume()`, which persists the
+  value in NVS. Slider changes are throttled (100 ms, plus 0/100 endpoints)
+  and the final value is applied on release; mute remembers the last non-zero
+  volume. `UpdateStatusBar()` polls the codec and refreshes the icon, percentage
+  and slider when volume changes externally (e.g. `self.audio_speaker.set_volume`),
+  while the slider is not being dragged. Taps and slider drags inside the panel
+  are excluded from the chat tap recognizer, and a tap outside an open panel
+  closes it without toggling chat or backlight.
+- **BOOT button** keeps its stock behaviour (toggle chat; Wi-Fi configuration at
+  startup).
+
+Verified on hardware (COM5 log): messenger bubbles and scrolling; single tap
+after the window toggles `idle <-> connecting/listening`; double tap logs
+`Backlight off (saved brightness 40%)` / `Backlight restored to 40%` without a
+dialog state change; volume slider/mute produce `Set output volume` calls and
+survive a reboot (32% synced after boot); voice `set_volume` updates the UI
+(`Volume synced from codec: 70%`); tapping outside the panel logs
+`Tap outside volume panel: panel closed`; no panic/watchdog over reboots.
+Limitation: stock `AudioCodec::Start()` clamps a persisted volume of 0 to 10 at
+boot, so a mute state is not preserved across reboot (use the slider value,
+e.g. 1–100, or mute again after boot).
+
 ## Known limitations (Stage 1/2)
 
 - Wi-Fi provisioning uses the stock hotspot portal: with no saved network the
@@ -74,9 +122,9 @@ audio/screen fields; during a ~50 s dialog the reading rose from 35 °C idle to
 - Touch is polled from the LVGL task (`int_gpio_num = GPIO_NUM_NC`) and uses
   `x_max=240`, `y_max=320` with `swap_xy` + `mirror_y` to map the FT6336G's
   portrait coordinates to the 320x240 landscape display.
-- Single tap toggles chat from anywhere on the screen via an LVGL pointer
-  input-device callback. Double tap and backlight toggle are planned for
-  Stage 3.
+- Single tap toggles chat from anywhere on the screen except the volume
+  controls; double tap toggles the backlight without persisting a zero
+  brightness (see Stage 3 above).
 - microSD mount is non-fatal; a missing or invalid card does not stop boot.
   It starts at the SDMMC probing frequency; high speed is for later validation.
   Verified: 4-bit mount, root directory listing (`System Volume Information/`,

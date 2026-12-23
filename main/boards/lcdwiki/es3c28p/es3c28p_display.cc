@@ -1,14 +1,33 @@
 #include "es3c28p_display.h"
 
 #include "application.h"
+#include "audio_codec.h"
+#include "backlight.h"
+#include "board.h"
 #include "config.h"
+#include "lvgl_theme.h"
+#include "settings.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <material_symbols.h>
 
+#include <algorithm>
 #include <cstdio>
 
 #define TAG "Es3c28pDisplay"
+
+namespace {
+constexpr int kVolumeApplyIntervalUs = 100 * 1000;
+constexpr int kTapSuppressAfterPanelCloseUs = 300 * 1000;
+constexpr int64_t kBacklightOffSettleUs = 1500 * 1000;
+constexpr int kVolumePanelWidth = 250;
+constexpr int kVolumePanelHeight = 88;
+constexpr int kTopButtonSize = 28;
+constexpr int kPanelButtonSize = 32;
+constexpr int kDefaultVolume = 70;
+constexpr int kDefaultBrightness = 75;
+}  // namespace
 
 void Es3c28pDisplay::SetupUI() {
     SpiLcdDisplay::SetupUI();
@@ -28,6 +47,26 @@ void Es3c28pDisplay::SetupUI() {
         lv_obj_add_flag(battery_label_, LV_OBJ_FLAG_HIDDEN);
     }
 
+    // The stock mute glyph is replaced by the volume button below, which shows
+    // the same muted/unmuted state and opens the volume panel.
+    if (mute_label_ != nullptr) {
+        lv_label_set_text(mute_label_, "");
+        lv_obj_add_flag(mute_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // The WeChat layout paints the assistant emotion (a large emoji image or
+    // glyph) centred over the chat bubbles, which covers the text on this small
+    // 320x240 screen. Keep the emotion objects allocated (SetTheme and
+    // ShowEmotion reference them) but never show them, and mark the emotion as
+    // image-backed so ShowEmotion() does not fall back to the glyph label.
+    emotion_uses_image_ = true;
+    if (emoji_label_ != nullptr) {
+        lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (emoji_image_ != nullptr) {
+        lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+    }
+
     // Lift the Wi-Fi/network glyph by 4 px. It sits in a flex row, where
     // translate offsets are not reliably visible, so use a layout margin pair
     // (-4 top / +4 bottom): the flex box keeps its height but the item is
@@ -38,13 +77,18 @@ void Es3c28pDisplay::SetupUI() {
     }
 
     // Battery percentage sits in the right icon group.
-    // The base top bar creates [network_label_, right_icons].
+    // The base top bar creates [network_label_, right_icons]. Leave room on
+    // the right for the screen-level volume button so the speaker icon owns
+    // the top-right corner and the charge is shifted slightly left.
     lv_obj_t* right_icons = top_bar_ != nullptr ? lv_obj_get_child(top_bar_, 1) : nullptr;
     if (right_icons != nullptr) {
+        lv_obj_set_style_margin_right(right_icons, 33, 0);
+
         battery_percent_label_ = lv_label_create(right_icons);
         lv_label_set_text(battery_percent_label_, "--%");
         lv_obj_set_style_margin_left(battery_percent_label_, 4, 0);
     }
+    CreateVolumeUi();
 
     // Temperature sits just right of the Wi-Fi/network icon. Ignore the flex
     // layout of top_bar_ so the battery/status arrangement stays unchanged.
@@ -55,26 +99,530 @@ void Es3c28pDisplay::SetupUI() {
         lv_obj_align_to(temperature_label_, network_label_, LV_ALIGN_OUT_RIGHT_MID, 4, 4);
     }
 
-    // The stock chat UI has no touch handlers at all, and its overlay widgets
-    // (emoji box, status bar, bottom bar, chat bubbles) swallow clicks before
-    // they can reach the screen or content area. Listen on the LVGL pointer
-    // input device instead, so a tap anywhere on the panel reaches us no
-    // matter which widget happens to be on top.
-    lv_indev_t* touch = nullptr;
+    // Belt and braces for the messenger-style chat: have newly created
+    // containers/bubbles bubble click events up to the chat area instead of
+    // swallowing them.
+    if (content_ != nullptr) {
+        lv_obj_add_event_cb(
+            content_,
+            [](lv_event_t* event) {
+                auto* chat = static_cast<lv_obj_t*>(lv_event_get_user_data(event));
+                uint32_t count = lv_obj_get_child_cnt(chat);
+                if (count > 0) {
+                    lv_obj_t* child = lv_obj_get_child(chat, count - 1);
+                    if (child != nullptr) {
+                        lv_obj_add_flag(child, LV_OBJ_FLAG_EVENT_BUBBLE);
+                    }
+                }
+            },
+            LV_EVENT_CHILD_CREATED, content_);
+    }
+
+    // The stock chat UI has no touch handlers of its own, and its overlay
+    // widgets (emoji box, status bar, bottom bar, chat bubbles) swallow clicks
+    // before they reach the screen. Listen on the LVGL pointer input device so
+    // taps anywhere outside the volume controls reach the tap recognizer. Only
+    // LV_EVENT_SHORT_CLICKED is used for taps: LVGL does not send it for
+    // scrolling/dragging or long presses.
+    touch_indev_ = nullptr;
     for (lv_indev_t* indev = lv_indev_get_next(nullptr); indev != nullptr;
          indev = lv_indev_get_next(indev)) {
         if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
-            touch = indev;
+            touch_indev_ = indev;
             break;
         }
     }
-    if (touch == nullptr) {
+    if (touch_indev_ == nullptr) {
         ESP_LOGW(TAG, "No pointer input device found; touch tap handler not installed");
         return;
     }
 
-    lv_indev_add_event_cb(touch, OnTap, LV_EVENT_CLICKED, touch);
-    ESP_LOGI(TAG, "Touch tap handler installed");
+    esp_timer_create_args_t timer_args = {};
+    timer_args.callback = SingleTapTimerCallback;
+    timer_args.arg = this;
+    timer_args.dispatch_method = ESP_TIMER_TASK;
+    timer_args.name = "es3c28p_tap";
+    timer_args.skip_unhandled_events = true;
+    esp_err_t err = esp_timer_create(&timer_args, &single_tap_timer_);
+    if (err != ESP_OK) {
+        single_tap_timer_ = nullptr;
+        ESP_LOGW(TAG, "Failed to create single tap timer: %s", esp_err_to_name(err));
+    }
+
+    lv_indev_add_event_cb(touch_indev_, OnShortClick, LV_EVENT_SHORT_CLICKED, this);
+    lv_indev_add_event_cb(touch_indev_, OnClickConsume, LV_EVENT_CLICKED, this);
+    ESP_LOGI(TAG, "Touch tap handler installed (double tap window %d ms)", kTapDoubleWindowMs);
+}
+
+void Es3c28pDisplay::CreateVolumeUi() {
+    // Helper for a transparent icon button with a hit area larger than its box.
+    auto create_icon_button = [](lv_obj_t* parent, int32_t size, const char* glyph,
+                                 lv_event_cb_t cb, void* user_data,
+                                 lv_obj_t** icon_out) -> lv_obj_t* {
+        lv_obj_t* button = lv_obj_create(parent);
+        lv_obj_set_size(button, size, size);
+        lv_obj_set_style_bg_opa(button, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(button, 0, 0);
+        lv_obj_set_style_pad_all(button, 0, 0);
+        lv_obj_set_style_radius(button, 8, 0);
+        lv_obj_set_style_shadow_width(button, 0, 0);
+        lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_ext_click_area(button, 8);
+        lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, user_data);
+
+        lv_obj_t* icon = lv_label_create(button);
+        lv_label_set_text(icon, glyph);
+        lv_obj_center(icon);
+        if (icon_out != nullptr) {
+            *icon_out = icon;
+        }
+        return button;
+    };
+
+    // Top-right button: opens/closes the volume panel. It is a child of the
+    // active screen rather than the top-bar flex row: the full-width status
+    // bar is created later on top of top_bar_ and would swallow taps aimed at
+    // any widget inside the bar. Keeping it on the screen layer also lets the
+    // button sit in the very corner while the battery stays in the flex row.
+    volume_button_ =
+        create_icon_button(lv_screen_active(), kTopButtonSize, MATERIAL_SYMBOLS_VOLUME_UP,
+                           OnVolumeButtonClicked, this, &volume_button_icon_);
+    lv_obj_align(volume_button_, LV_ALIGN_TOP_RIGHT, -7, 3);
+    lv_obj_set_ext_click_area(volume_button_, 10);
+
+    // Floating panel above the chat area, hidden until the top-bar button is
+    // tapped. It is a child of the active screen so it stays above the chat
+    // container and never receives chat tap handling.
+    volume_panel_ = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(volume_panel_, kVolumePanelWidth, kVolumePanelHeight);
+    lv_obj_align(volume_panel_, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_obj_set_style_bg_opa(volume_panel_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(volume_panel_, 12, 0);
+    lv_obj_set_style_border_width(volume_panel_, 1, 0);
+    lv_obj_set_style_pad_all(volume_panel_, 0, 0);
+    lv_obj_set_style_shadow_width(volume_panel_, 14, 0);
+    lv_obj_set_style_shadow_offset_y(volume_panel_, 3, 0);
+    lv_obj_set_style_shadow_opa(volume_panel_, LV_OPA_30, 0);
+    lv_obj_set_style_shadow_color(volume_panel_, lv_color_black(), 0);
+    lv_obj_remove_flag(volume_panel_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN);
+
+    // Title row: only the numeric percentage and the close button; the
+    // speaker glyph is already on the top-bar button, and a second glyph here
+    // overlapped the value on this panel width.
+    volume_percent_label_ = lv_label_create(volume_panel_);
+    lv_label_set_text(volume_percent_label_, "70%");
+    lv_obj_align(volume_percent_label_, LV_ALIGN_TOP_LEFT, 12, 6);
+
+    volume_close_button_ = create_icon_button(volume_panel_, 28, MATERIAL_SYMBOLS_CLOSE,
+                                              OnVolumeCloseClicked, this, &volume_close_icon_);
+    lv_obj_align(volume_close_button_, LV_ALIGN_TOP_RIGHT, -8, 6);
+
+    mute_button_ = create_icon_button(volume_panel_, kPanelButtonSize, MATERIAL_SYMBOLS_VOLUME_UP,
+                                      OnMuteClicked, this, &mute_button_icon_);
+    lv_obj_align(mute_button_, LV_ALIGN_BOTTOM_LEFT, 10, -8);
+
+    volume_slider_ = lv_slider_create(volume_panel_);
+    lv_slider_set_range(volume_slider_, 0, 100);
+    lv_obj_set_size(volume_slider_, 182, 8);
+    lv_obj_align_to(volume_slider_, mute_button_, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
+    lv_obj_set_ext_click_area(volume_slider_, 12);
+    lv_obj_set_style_pad_all(volume_slider_, 4, LV_PART_KNOB);
+    lv_obj_add_event_cb(volume_slider_, OnVolumeSliderValueChanged, LV_EVENT_VALUE_CHANGED, this);
+    lv_obj_add_event_cb(volume_slider_, OnVolumeSliderReleased, LV_EVENT_RELEASED, this);
+    lv_obj_add_event_cb(volume_slider_, OnVolumeSliderReleased, LV_EVENT_PRESS_LOST, this);
+
+    ApplyThemeToVolumeUi();
+    last_shown_volume_.store(kDefaultVolume);
+    RefreshVolumeUi(kDefaultVolume, true);
+}
+
+void Es3c28pDisplay::ApplyThemeToVolumeUi() {
+    auto* theme = static_cast<LvglTheme*>(current_theme_);
+    if (theme == nullptr) {
+        return;
+    }
+
+    DisplayLockGuard lock(this);
+
+    const lv_font_t* icon_font =
+        theme->icon_font() != nullptr ? theme->icon_font()->font() : nullptr;
+    if (icon_font != nullptr) {
+        for (lv_obj_t* label : {volume_button_icon_, mute_button_icon_, volume_close_icon_}) {
+            if (label != nullptr) {
+                lv_obj_set_style_text_font(label, icon_font, 0);
+            }
+        }
+    }
+
+    if (volume_panel_ != nullptr) {
+        lv_obj_set_style_bg_color(volume_panel_, theme->chat_background_color(), 0);
+        lv_obj_set_style_border_color(volume_panel_, theme->border_color(), 0);
+    }
+    if (volume_slider_ != nullptr) {
+        lv_obj_set_style_bg_color(volume_slider_, theme->border_color(), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(volume_slider_, LV_OPA_30, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(volume_slider_, lv_color_hex(0x2196F3), LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(volume_slider_, lv_color_hex(0x2196F3), LV_PART_KNOB);
+    }
+}
+
+void Es3c28pDisplay::SetTheme(Theme* theme) {
+    LcdDisplay::SetTheme(theme);
+    ApplyThemeToVolumeUi();
+}
+
+bool Es3c28pDisplay::SetEmotion(const char* emotion) {
+    // Suppress the centred emotion overlay: on 320x240 it hides the chat
+    // bubbles. SetEmotion is expected to succeed, so report success without
+    // rendering anything.
+    DisplayLockGuard lock(this);
+    if (gif_controller_) {
+        gif_controller_->Stop();
+        gif_controller_.reset();
+    }
+    if (emoji_image_ != nullptr) {
+        lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (emoji_label_ != nullptr) {
+        lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    emotion_uses_image_ = true;
+    return true;
+}
+
+void Es3c28pDisplay::RefreshVolumeUi(int volume, bool force_slider) {
+    DisplayLockGuard lock(this);
+    volume = std::clamp(volume, 0, 100);
+
+    const char* icon = volume == 0 ? MATERIAL_SYMBOLS_VOLUME_OFF : MATERIAL_SYMBOLS_VOLUME_UP;
+    if (volume_button_icon_ != nullptr) {
+        lv_label_set_text(volume_button_icon_, icon);
+    }
+    if (mute_button_icon_ != nullptr) {
+        lv_label_set_text(mute_button_icon_, icon);
+    }
+    if (volume_percent_label_ != nullptr) {
+        char text[8];
+        std::snprintf(text, sizeof(text), "%d%%", volume);
+        lv_label_set_text(volume_percent_label_, text);
+    }
+    if (volume_slider_ != nullptr && (force_slider || !lv_slider_is_dragged(volume_slider_))) {
+        updating_volume_slider_ = true;
+        lv_slider_set_value(volume_slider_, volume, LV_ANIM_OFF);
+        updating_volume_slider_ = false;
+    }
+    last_shown_volume_.store(volume);
+}
+
+void Es3c28pDisplay::UpdateVolumePercentLabel(int volume) {
+    DisplayLockGuard lock(this);
+    if (volume_percent_label_ != nullptr) {
+        char text[8];
+        std::snprintf(text, sizeof(text), "%d%%", volume);
+        lv_label_set_text(volume_percent_label_, text);
+    }
+}
+
+void Es3c28pDisplay::SyncVolumeFromCodec() {
+    auto* codec = Board::GetInstance().GetAudioCodec();
+    if (codec == nullptr) {
+        return;
+    }
+    int volume = std::clamp(codec->output_volume(), 0, 100);
+    if (volume > 0) {
+        last_nonzero_volume_.store(volume);
+    }
+    if (volume == last_shown_volume_.load()) {
+        return;
+    }
+    {
+        DisplayLockGuard lock(this);
+        if (volume_slider_ != nullptr && lv_slider_is_dragged(volume_slider_)) {
+            return;
+        }
+        RefreshVolumeUi(volume, false);
+    }
+    ESP_LOGI(TAG, "Volume synced from codec: %d%%", volume);
+}
+
+void Es3c28pDisplay::SetVolumePanelVisible(bool visible) {
+    if (volume_panel_ == nullptr) {
+        return;
+    }
+    {
+        DisplayLockGuard lock(this);
+        if (visible) {
+            lv_obj_remove_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(volume_panel_);
+        } else {
+            lv_obj_add_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    ESP_LOGI(TAG, "Volume panel %s", visible ? "opened" : "closed");
+
+    if (visible) {
+        int volume = last_shown_volume_.load();
+        if (auto* codec = Board::GetInstance().GetAudioCodec(); codec != nullptr) {
+            volume = std::clamp(codec->output_volume(), 0, 100);
+        }
+        RefreshVolumeUi(volume, true);
+    }
+}
+
+void Es3c28pDisplay::ToggleVolumePanel() {
+    if (volume_panel_ == nullptr) {
+        return;
+    }
+    SetVolumePanelVisible(lv_obj_has_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN));
+}
+
+void Es3c28pDisplay::ApplyPendingVolume() {
+    int volume = pending_volume_;
+    if (volume < 0) {
+        return;
+    }
+    pending_volume_ = -1;
+    volume = std::clamp(volume, 0, 100);
+    last_volume_apply_us_ = esp_timer_get_time();
+
+    auto* codec = Board::GetInstance().GetAudioCodec();
+    if (codec != nullptr && codec->output_volume() != volume) {
+        codec->SetOutputVolume(volume);
+        ESP_LOGI(TAG, "Volume slider set %d%%", volume);
+    }
+    if (volume > 0) {
+        last_nonzero_volume_.store(volume);
+    }
+    RefreshVolumeUi(volume, false);
+}
+
+void Es3c28pDisplay::CancelPendingTap() {
+    pending_tap_seq_.store(0);
+    if (single_tap_timer_ != nullptr && esp_timer_is_active(single_tap_timer_)) {
+        esp_timer_stop(single_tap_timer_);
+    }
+}
+
+void Es3c28pDisplay::ToggleBacklight() {
+    auto* backlight = Board::GetInstance().GetBacklight();
+    if (backlight == nullptr) {
+        ESP_LOGW(TAG, "Double tap ignored: no backlight");
+        return;
+    }
+
+    if (!backlight_off_.load()) {
+        int saved = 0;
+        {
+            Settings settings("display", false);
+            saved = settings.GetInt("brightness", -1);
+        }
+        if (saved <= 0 || saved > 100) {
+            saved = backlight->brightness();
+        }
+        if (saved <= 0 || saved > 100) {
+            saved = kDefaultBrightness;
+        }
+        backlight_saved_.store(static_cast<uint8_t>(saved));
+        backlight_off_.store(true);
+        backlight_off_at_us_.store(esp_timer_get_time());
+        backlight->SetBrightness(0);  // non-permanent: NVS keeps the saved value
+        ESP_LOGI(TAG, "Backlight off (saved brightness %d%%)", saved);
+    } else {
+        int saved = backlight_saved_.load();
+        backlight_off_.store(false);
+        backlight->SetBrightness(static_cast<uint8_t>(saved));
+        ESP_LOGI(TAG, "Backlight restored to %d%%", saved);
+    }
+}
+
+bool Es3c28pDisplay::IsPointInObj(const lv_obj_t* obj, const lv_point_t& point, int extra) {
+    if (obj == nullptr || lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) {
+        return false;
+    }
+    lv_area_t area;
+    lv_obj_get_coords(obj, &area);
+    return point.x >= area.x1 - extra && point.x <= area.x2 + extra && point.y >= area.y1 - extra &&
+           point.y <= area.y2 + extra;
+}
+
+bool Es3c28pDisplay::IsPointInVolumeUi(const lv_point_t& point) const {
+    if (IsPointInObj(volume_button_, point, 10)) {
+        return true;
+    }
+    return IsPointInObj(volume_panel_, point, 0);
+}
+
+void Es3c28pDisplay::HandleShortClick(lv_indev_t* indev) {
+    if (indev == nullptr) {
+        return;
+    }
+
+    lv_point_t point;
+    lv_indev_get_point(indev, &point);
+
+    // Taps on the volume button/panel belong to those widgets, never to the
+    // chat tap recognizer.
+    if (IsPointInVolumeUi(point)) {
+        CancelPendingTap();
+        return;
+    }
+
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us < suppress_taps_until_us_) {
+        lv_indev_stop_processing(indev);
+        return;
+    }
+
+    // A tap outside an open panel dismisses it without toggling chat or
+    // backlight; ignore a quick follow-up tap so a double tap on the backdrop
+    // cannot leak into the chat recognizer.
+    if (volume_panel_ != nullptr && !lv_obj_has_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN)) {
+        SetVolumePanelVisible(false);
+        suppress_taps_until_us_ = now_us + kTapSuppressAfterPanelCloseUs;
+        ESP_LOGI(TAG, "Tap outside volume panel: panel closed");
+        lv_indev_stop_processing(indev);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Tap at (%d, %d)", static_cast<int>(point.x), static_cast<int>(point.y));
+    // Consume the short click so no widget underneath reacts to it.
+    lv_indev_stop_processing(indev);
+
+    if (pending_tap_seq_.exchange(0) != 0) {
+        if (single_tap_timer_ != nullptr) {
+            esp_timer_stop(single_tap_timer_);
+        }
+        ESP_LOGI(TAG, "Double tap recognized");
+        ToggleBacklight();
+        return;
+    }
+
+    // First tap: wait for the double-tap window before toggling the chat.
+    pending_tap_seq_.store(next_tap_seq_);
+    if (++next_tap_seq_ == 0) {
+        next_tap_seq_ = 1;
+    }
+    if (single_tap_timer_ != nullptr) {
+        esp_err_t err = esp_timer_start_once(single_tap_timer_, kTapDoubleWindowMs * 1000);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to start single tap timer: %s", esp_err_to_name(err));
+            if (pending_tap_seq_.exchange(0) != 0) {
+                ESP_LOGI(TAG, "Single tap: toggling chat state");
+                Application::GetInstance().ToggleChatState();
+            }
+        }
+    } else if (pending_tap_seq_.exchange(0) != 0) {
+        ESP_LOGI(TAG, "Single tap: toggling chat state");
+        Application::GetInstance().ToggleChatState();
+    }
+}
+
+void Es3c28pDisplay::SingleTapTimerCallback(void* arg) {
+    auto* self = static_cast<Es3c28pDisplay*>(arg);
+    if (self == nullptr) {
+        return;
+    }
+    if (self->pending_tap_seq_.exchange(0) == 0) {
+        return;
+    }
+    ESP_LOGI(TAG, "Single tap: toggling chat state");
+    // ToggleChatState only sets an event bit, so the timer task may call it.
+    Application::GetInstance().ToggleChatState();
+}
+
+void Es3c28pDisplay::OnShortClick(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->HandleShortClick(self->touch_indev_);
+}
+
+void Es3c28pDisplay::OnClickConsume(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr || self->touch_indev_ == nullptr) {
+        return;
+    }
+    lv_point_t point;
+    lv_indev_get_point(self->touch_indev_, &point);
+    // Let clicks inside the volume UI reach their widgets; swallow all others.
+    if (self->IsPointInVolumeUi(point)) {
+        return;
+    }
+    lv_indev_stop_processing(self->touch_indev_);
+}
+
+void Es3c28pDisplay::OnVolumeButtonClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->CancelPendingTap();
+    self->ToggleVolumePanel();
+}
+
+void Es3c28pDisplay::OnVolumeCloseClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->SetVolumePanelVisible(false);
+}
+
+void Es3c28pDisplay::OnMuteClicked(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    auto* codec = Board::GetInstance().GetAudioCodec();
+    if (codec == nullptr) {
+        return;
+    }
+    int current = std::clamp(codec->output_volume(), 0, 100);
+    int target = 0;
+    if (current > 0) {
+        self->last_nonzero_volume_.store(current);
+        target = 0;
+    } else {
+        int saved = self->last_nonzero_volume_.load();
+        target = saved > 0 ? saved : kDefaultVolume;
+    }
+    codec->SetOutputVolume(target);
+    self->pending_volume_ = -1;
+    self->last_volume_apply_us_ = esp_timer_get_time();
+    if (target > 0) {
+        self->last_nonzero_volume_.store(target);
+    }
+    self->RefreshVolumeUi(target, true);
+    ESP_LOGI(TAG, "Mute button: %s (volume=%d)", target == 0 ? "muted" : "unmuted", target);
+}
+
+void Es3c28pDisplay::OnVolumeSliderValueChanged(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr || self->volume_slider_ == nullptr || self->updating_volume_slider_) {
+        return;
+    }
+    int volume = std::clamp(static_cast<int>(lv_slider_get_value(self->volume_slider_)), 0, 100);
+    self->pending_volume_ = volume;
+    self->UpdateVolumePercentLabel(volume);
+
+    // Dragging fires VALUE_CHANGED for every pixel step. Applying the volume
+    // calls the codec and persists it to NVS, so throttle intermediate updates
+    // and always flush the final value on release.
+    const int64_t now_us = esp_timer_get_time();
+    if (volume == 0 || volume == 100 || self->last_volume_apply_us_ == 0 ||
+        now_us - self->last_volume_apply_us_ >= kVolumeApplyIntervalUs) {
+        self->ApplyPendingVolume();
+    }
+}
+
+void Es3c28pDisplay::OnVolumeSliderReleased(lv_event_t* event) {
+    auto* self = static_cast<Es3c28pDisplay*>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    self->ApplyPendingVolume();
 }
 
 void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
@@ -89,6 +637,21 @@ void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
         if (temperature_label_ != nullptr && network_label_ != nullptr) {
             lv_obj_align_to(temperature_label_, network_label_, LV_ALIGN_OUT_RIGHT_MID, 4, 4);
         }
+    }
+
+    // Pick up volume changes made by voice/MCP tools, and keep the top-bar
+    // volume button in sync with the mute state.
+    SyncVolumeFromCodec();
+
+    // If the backlight was changed externally (e.g. self.screen.set_brightness)
+    // while our double-tap toggle considered it off, drop the stale off state.
+    auto* backlight = Board::GetInstance().GetBacklight();
+    if (backlight != nullptr && backlight_off_.load() &&
+        esp_timer_get_time() - backlight_off_at_us_.load() > kBacklightOffSettleUs &&
+        backlight->brightness() > 0) {
+        backlight_off_.store(false);
+        backlight_saved_.store(backlight->brightness());
+        ESP_LOGI(TAG, "Backlight changed externally (brightness=%d%%)", backlight->brightness());
     }
 
     const int64_t now_us = esp_timer_get_time();
@@ -150,16 +713,4 @@ void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
     } else if (have_temperature) {
         ESP_LOGI(TAG, "Telemetry: battery=n/a, chip=%.1f°C", temperature);
     }
-}
-
-void Es3c28pDisplay::OnTap(lv_event_t* event) {
-    auto* indev = static_cast<lv_indev_t*>(lv_event_get_user_data(event));
-    if (indev != nullptr) {
-        lv_point_t point;
-        lv_indev_get_point(indev, &point);
-        ESP_LOGI(TAG, "Tap at (%d, %d)", static_cast<int>(point.x), static_cast<int>(point.y));
-        // Consume the click so the widget under the finger does not also react.
-        lv_indev_stop_processing(indev);
-    }
-    Application::GetInstance().ToggleChatState();
 }
