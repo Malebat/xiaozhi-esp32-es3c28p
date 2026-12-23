@@ -280,6 +280,38 @@ duplicate test key; a card without enough free space or absent card is skipped
 safely. The test entries were removed from the card by a temporary cleanup
 build, and the final stock build was re-flashed and verified stable.
 
+## RGB LED voice control (Stage 6)
+
+`Es3c28pLed` (WS2812 on IO42) keeps its automatic state indication (blue
+connecting/starting, red listening, green speaking/notifying, blinking while
+activating/upgrading, off in idle at `LED_BRIGHTNESS_PERCENT` = 90%) and adds a
+manual override for voice/MCP control:
+
+- `self.led.set_color` (`red`, `green`, `blue`: 0-255 integers) — solid manual
+  color;
+- `self.led.set_brightness` (`brightness`: 0-100 percent) — scales the manual
+  color (uses the last manual color, white by default). This controls the RGB
+  status LED/diode, not the LCD backlight (`self.screen.set_brightness`); use
+  voice wording like «яркость подсветки» / «яркость диода» for the LED, and
+  «яркость 20» stays a screen-brightness request;
+- `self.led.turn_off` — turns the LED off in manual mode;
+- `self.led.set_auto` — returns to automatic state indication immediately;
+- `self.led.status` — reports mode (`auto`/`manual`), `manual_on`, stored
+  manual `red`/`green`/`blue` and `brightness`.
+
+Manual mode lasts for the rest of the dialog and while the device is idle, so
+a color requested by voice stays visible after the reply ends. The automatic
+return to `listening` after `speaking` (follow-up listening) does not reset it.
+Leaving `idle` to start a new dialog or entering a system state (`starting`,
+`wifi_configuring`, `activating`, `upgrading`, `audio_testing`) resets manual
+mode and restores the standard state colors. Same-state refreshes (e.g. VAD
+changes) never overwrite the manual color. Manual color/brightness
+are stored in RAM only and are lost on reboot (the LED starts in automatic
+mode); brightness defaults to the automatic 90% and clipping/range validation
+is handled by the MCP property schema (0-255 / 0-100). All LED updates are
+mutex-protected; the blink timer is cancelled on manual commands and guarded
+by an active flag so a late timer callback cannot override the manual color.
+
 ## Known limitations (Stage 1/2)
 
 - Wi-Fi provisioning uses the stock hotspot portal: with no saved network the
@@ -316,4 +348,4 @@ build, and the final stock build was re-flashed and verified stable.
   90% default brightness (`LED_BRIGHTNESS_PERCENT`): blue for boot/connecting,
   red for listening, green for speaking/notifications, blinking while
   activating/upgrading, off in idle. Verified visually on hardware. Manual
-  color/brightness control (voice/MCP) is planned for Stage 6.
+  color/brightness control via voice/MCP is implemented in Stage 6 (see above).

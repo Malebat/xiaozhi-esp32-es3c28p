@@ -322,7 +322,6 @@ public:
 
         InitializePlayer();
         InitializeTools();
-
     }
 
     void InitializePlayer() {
@@ -404,6 +403,22 @@ public:
                                  cJSON_CreateString(SdAudioPlayer::RelativeName(dir).c_str()));
         }
         cJSON_AddItemToObject(root, "folders", folders);
+        char* printed = cJSON_PrintUnformatted(root);
+        std::string result(printed != nullptr ? printed : "{}");
+        cJSON_free(printed);
+        cJSON_Delete(root);
+        return result;
+    }
+
+    std::string LedStatusJson(Led* led) {
+        Es3c28pLed::State state = static_cast<Es3c28pLed*>(led)->GetState();
+        cJSON* root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "mode", state.manual ? "manual" : "auto");
+        cJSON_AddBoolToObject(root, "manual_on", state.manual_on);
+        cJSON_AddNumberToObject(root, "red", state.red);
+        cJSON_AddNumberToObject(root, "green", state.green);
+        cJSON_AddNumberToObject(root, "blue", state.blue);
+        cJSON_AddNumberToObject(root, "brightness", state.brightness);
         char* printed = cJSON_PrintUnformatted(root);
         std::string result(printed != nullptr ? printed : "{}");
         cJSON_free(printed);
@@ -494,6 +509,68 @@ public:
                 sd_player_.PostPlayRandom(properties["folder"].value<std::string>());
                 return true;
             });
+
+        Led* led = GetLed();
+        mcp.AddTool(
+            "self.led.set_color",
+            "Set the RGB status LED (onboard WS2812 / диод / светодиод, NOT the LCD screen "
+            "backlight) of the device to a solid color in manual mode. Use this for voice "
+            "requests like «включи красный/зелёный/синий светодиод», «включи свет», «цвет "
+            "диода», «RGB color», `red`, `green`, `blue` are 0-255 channel levels. The color "
+            "stays in manual mode for the rest of the dialog and while the device is idle "
+            "until a new dialog starts from idle, `self.led.set_auto` is called, or the device "
+            "reboots.",
+            PropertyList({Property("red", kPropertyTypeInteger, 0, 255),
+                          Property("green", kPropertyTypeInteger, 0, 255),
+                          Property("blue", kPropertyTypeInteger, 0, 255)}),
+            [led](const PropertyList& properties) -> ReturnValue {
+                uint8_t r = static_cast<uint8_t>(properties["red"].value<int>());
+                uint8_t g = static_cast<uint8_t>(properties["green"].value<int>());
+                uint8_t b = static_cast<uint8_t>(properties["blue"].value<int>());
+                static_cast<Es3c28pLed*>(led)->SetColor(r, g, b);
+                return true;
+            });
+        mcp.AddTool("self.led.set_brightness",
+                    "Set the brightness of the RGB status LED / indicator diode in manual mode "
+                    "(0-100 percent). Use for «яркость подсветки», «яркость диода», «яркость "
+                    "светодиода», «яркость RGB», «LED brightness». This is the RGB status LED, "
+                    "NOT the LCD/display backlight; do not use this tool for screen brightness "
+                    "(`self.screen.set_brightness`). Uses the last manual color (white by "
+                    "default). The manual state lasts for the rest of the dialog and while idle "
+                    "until a new dialog starts from idle, `self.led.set_auto` is called, or it "
+                    "reboots.",
+                    PropertyList({Property("brightness", kPropertyTypeInteger, 0, 100)}),
+                    [led](const PropertyList& properties) -> ReturnValue {
+                        uint8_t brightness =
+                            static_cast<uint8_t>(properties["brightness"].value<int>());
+                        static_cast<Es3c28pLed*>(led)->SetBrightness(brightness);
+                        return true;
+                    });
+        mcp.AddTool("self.led.turn_off",
+                    "Turn off the RGB status LED (onboard WS2812 / диод / светодиод, NOT the LCD "
+                    "screen) in manual mode. Use for «выключи светодиод», «выключи диод», "
+                    "«погаси индикатор», «turn off the LED». The LED stays off for the rest of "
+                    "the dialog and while idle until a new color/brightness command, "
+                    "`self.led.set_auto`, a new dialog from idle, or a reboot.",
+                    PropertyList(), [led](const PropertyList&) -> ReturnValue {
+                        static_cast<Es3c28pLed*>(led)->TurnOff();
+                        return true;
+                    });
+        mcp.AddTool(
+            "self.led.set_auto",
+            "Return the RGB status LED (onboard WS2812 / диод / светодиод) to automatic mode: "
+            "it shows the standard device state colors (blue connecting, red listening, green "
+            "speaking, off in idle). Use for requests like «верни обычный режим», «верни "
+            "автоматическую подсветку».",
+            PropertyList(), [led](const PropertyList&) -> ReturnValue {
+                static_cast<Es3c28pLed*>(led)->SetAutoMode();
+                return true;
+            });
+        mcp.AddTool("self.led.status",
+                    "Get the RGB status LED mode (auto/manual), stored manual color, brightness "
+                    "and whether the manual LED is on.",
+                    PropertyList(),
+                    [this, led](const PropertyList&) -> ReturnValue { return LedStatusJson(led); });
     }
 
     virtual AudioCodec* GetAudioCodec() override {
