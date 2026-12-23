@@ -32,7 +32,39 @@ From the repository root with ESP-IDF v6.1.1 exported:
 python scripts/build.py lcdwiki/es3c28p --name es3c28p
 ```
 
-The build produces `build/merged-binary.bin`.
+The build produces `build/merged-binary.bin`. `config.json` fixes the OTA
+identity (`manufacturer: lcdwiki`, `type: es3c28p`, build name `es3c28p`) and
+the variant flags (octal 8 MB PSRAM at 80 MHz, WeChat message bubbles); the
+board is auto-discovered by `scripts/build.py`.
+
+### Flashing the board
+
+With the board on COM5 (USB-Serial/JTAG) and ESP-IDF v6.1.1 exported:
+
+```powershell
+$env:IDF_TARGET = 'esp32s3'
+idf.py -p COM5 flash
+```
+
+The build/flash command changes the local `sdkconfig`/build state; rebuild via
+`python scripts/build.py lcdwiki/es3c28p --name es3c28p` before flashing a
+release. Automatic OTA installation is disabled (see below); firmware updates
+are installed manually over USB.
+
+### Voice/MCP control summary
+
+| Capability | Tool / action |
+| --- | --- |
+| Chat | single tap, BOOT button, wake word `Hi,ESP` (`wn9_hiesp`) |
+| Backlight | double tap, or `self.screen.set_brightness` |
+| Volume | top-right button/panel, or `self.audio_speaker.set_volume` |
+| Status/telemetry | top bar: clock/status, Wi-Fi, battery %, CPU temperature; `self.get_device_status` |
+| Weather (SPb) | idle card from Open-Meteo (auto refresh) |
+| microSD player | music-note button/panel, `self.sd.*` tools |
+| RGB LED | `self.led.set_color`, `self.led.set_brightness`, `self.led.turn_off`, `self.led.set_auto`, `self.led.status` |
+| News headlines | `News.GetHeadlines` (voice: «Что нового?») |
+
+Detailed behavior, verification logs and limitations follow.
 
 ## Status bar and telemetry (Stage 2)
 
@@ -238,8 +270,8 @@ on the LVGL, application or Wi-Fi event task:
   stale` and refreshed after reconnect; weather task stack high-water was about
   4.6-4.7 KB free of 8 KB and free SRAM stayed stable (~123-126 KB) across
   updates. The final build restores the 15 min interval and 60 s retry.
-  Visual check of the widget layout on the idle screen and hiding during
-  dialogs is pending user confirmation.
+  The widget layout on the idle screen and hiding during dialogs were confirmed
+  visually by the user.
 
 ## Startup update check and SD event log
 
@@ -350,7 +382,7 @@ Fontanka.ru...»).
   `xiaozhi.bin` is 0x33ddc0 bytes with 0xb2240 bytes (18%) free in the app
   partition.
 
-## Known limitations (Stage 1/2)
+## Known limitations and hardware notes
 
 - Wi-Fi provisioning uses the stock hotspot portal: with no saved network the
   board starts an open AP (`Xiaozhi-<softAP MAC>`; observed `Xiaozhi-644D`,
@@ -360,30 +392,60 @@ Fontanka.ru...»).
   the board connects; after reboot it reconnects automatically without
   starting the AP. If a phone shows an old cached portal page (404 on
   `/reboot`, `Failed to fetch`), open it in a private window or clear cache.
+  ESP32-S3 supports 2.4 GHz Wi-Fi only; network selection on the LCD is not
+  implemented (optional Stage 8).
 
 - Touch is polled from the LVGL task (`int_gpio_num = GPIO_NUM_NC`) and uses
   `x_max=240`, `y_max=320` with `swap_xy` + `mirror_y` to map the FT6336G's
   portrait coordinates to the 320x240 landscape display.
-- Single tap toggles chat from anywhere on the screen except the volume
-  controls; double tap toggles the backlight without persisting a zero
-  brightness (see Stage 3 above).
+- Single tap toggles chat from anywhere on the screen except the on-screen
+  controls (player/volume buttons and panels, identified by the LVGL object
+  that received the press); double tap toggles the backlight without
+  persisting a zero brightness (see Stage 3 above).
+- Battery: the ADC divider is 200k/200k (multiplier 2.0) and the value is
+  treated as reliable within ~10% tolerance (multimeter comparison was skipped
+  by decision). CHRG/STDBY is not wired to a GPIO, so charging indication can
+  be optimistic when the battery is disconnected and USB is connected.
+- Startup network requests: `https://api.tenclass.net/xiaozhi/ota/` is still
+  requested because MQTT/WebSocket config, server time and activation come from
+  it; automatic firmware download/install is disabled (see above). Temporary
+  server/network failures may show the alert `Check for new version failed,
+  will retry in 10 seconds`, after which the retry normally succeeds.
 - microSD mount is non-fatal; a missing or invalid card does not stop boot.
   It starts at the SDMMC probing frequency; high speed is for later validation.
-  Verified: 4-bit mount, root directory listing (`System Volume Information/`,
-  `scream_in_life.mp3`), reading the existing MP3 (9,348,797 bytes, valid ID3
-  header) and write/read/remove of a test file. Boot without a card is verified:
-  mount fails with `ESP_ERR_TIMEOUT`, warnings are logged and the board still
-  reaches `idle`. Hot reinsertion is implemented: a background task checks a
-  mounted card every 5 s (`SDCARD_REMOUNT_INTERVAL_MS`) and unmounts it when it
-  disappears, or retries mounting while no card is present. Repeated failed
-  probes are quiet; only the first miss is logged at warning level. Verified:
-  insert while running -> `SD card auto-mounted`, remove -> `SD card removed`,
-  reinsert -> mounted again, without reboot or panic. There is no on-screen SD
-  status yet, and open file handles are not protected against removal yet.
-- Open file handles are not yet guarded against card removal; this must be
-  handled when the SD player is added.
+  Verified: 4-bit mount, root directory listing, reading the existing MP3
+  (9,348,797 bytes, valid ID3 header) and write/read/remove of a test file.
+  Boot without a card is verified: mount fails with `ESP_ERR_TIMEOUT`, warnings
+  are logged and the board still reaches `idle`. Hot reinsertion is
+  implemented: a background task checks a mounted card every 5 s
+  (`SDCARD_REMOUNT_INTERVAL_MS`) and unmounts it when it disappears, or retries
+  mounting while no card is present. Repeated failed probes are quiet; only the
+  first miss is logged at warning level. Verified: insert while running ->
+  `SD card auto-mounted`, remove -> `SD card removed`, reinsert -> mounted
+  again, without reboot or panic. The player stops and waits for its file to
+  close before unmount, and SD access is guarded by a recursive mutex; SD state
+  is shown in the player panel. Physical card extraction during playback and
+  wake-word/voice interruption of real user folders were not exercised with
+  actual user media on the card.
 - RGB LED is driven by the board-local `Es3c28pLed` (WS2812 on IO42) at
   90% default brightness (`LED_BRIGHTNESS_PERCENT`): blue for boot/connecting,
   red for listening, green for speaking/notifications, blinking while
   activating/upgrading, off in idle. Verified visually on hardware. Manual
-  color/brightness control via voice/MCP is implemented in Stage 6 (see above).
+  color/brightness control via voice/MCP is implemented in Stage 6 (RAM only,
+  lost on reboot; resets when a new dialog starts from idle or in system
+  states).
+- News (`News.GetHeadlines`) is implemented as an asynchronous MCP tool because
+  this codebase has no legacy Thing/IoT framework. Service polls use `?test=1`
+  so they do not consume unread news; a user request performs a real GET
+  without `test`. Error branches (offline/HTTP error/`has_new=false`) are
+  implemented but were not all reproduced on hardware; `has_new` currently
+  requires at least one unread headline from the service.
+- Known benign warnings in logs: `Emoji not found: robot_2` (missing asset
+  emoji), the periodic `SD_HOST: src_freq_hz: 160000000` line while probing
+  without a card, and occasional MQTT UDP packet sequence warnings during
+  playback.
+- Memory budget (final build): ~95.3 KB free internal SRAM at idle, ~91.6–92.0
+  KB during voice/news dialog, startup watermark 33 468 B; app partition has
+  ~712 KiB free (18%) and assets ~6.3 MiB free. NVS stores only persistent
+  user settings (display brightness, audio volume, weather cache, Wi-Fi/server
+  configuration); LED manual state is not persisted.
