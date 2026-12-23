@@ -1,3 +1,7 @@
+<!-- README-I18N:START -->
+[English](./README.md) | **Русский**
+<!-- README-I18N:END -->
+
 # LCDWiki ES3C28P
 
 Плата ESP32-S3 (N16R8) с ILI9341V SPI LCD, ёмкостным сенсором FT6336G,

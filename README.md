@@ -1,3 +1,7 @@
+<!-- README-I18N:START -->
+**English** | [Русский](./README_ru.md)
+<!-- README-I18N:END -->
+
 # LCDWiki ES3C28P
 
 ESP32-S3 (N16R8) board with ILI9341V SPI LCD, FT6336G capacitive touch,
