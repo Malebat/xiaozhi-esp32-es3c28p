@@ -153,10 +153,21 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
     if (network_event_callback_) {
         network_event_callback_(event, data);
     }
+    for (const auto& callback : extra_network_event_callbacks_) {
+        if (callback) {
+            callback(event, data);
+        }
+    }
 }
 
 void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
     network_event_callback_ = std::move(callback);
+}
+
+void WifiBoard::AddNetworkEventCallback(NetworkEventCallback callback) {
+    if (callback) {
+        extra_network_event_callbacks_.push_back(std::move(callback));
+    }
 }
 
 void WifiBoard::OnWifiConnectTimeout(void* arg) {

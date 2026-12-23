@@ -2,6 +2,7 @@
 #define _ES3C28P_DISPLAY_H_
 
 #include "display/lcd_display.h"
+#include "weather_service.h"
 
 #include <atomic>
 #include <cstdint>
@@ -16,6 +17,10 @@ public:
     void ShowNotification(const char* notification, int duration_ms = 3000) override;
     void SetTheme(Theme* theme) override;
     bool SetEmotion(const char* emotion) override;
+    void SetChatMessage(const char* role, const char* content) override;
+    void RemoveChatMessage(const char* role, const char* content) override;
+    void ClearChatMessages() override;
+    void SetWeatherInfo(const WeatherInfo& info);
 
 private:
     static constexpr int kTapDoubleWindowMs = 350;
@@ -23,6 +28,21 @@ private:
     lv_obj_t* battery_percent_label_ = nullptr;
     lv_obj_t* temperature_label_ = nullptr;
     lv_obj_t* status_message_label_ = nullptr;
+
+    // Idle-screen weather widget.
+    lv_obj_t* weather_box_ = nullptr;
+    lv_obj_t* weather_icon_ = nullptr;
+    lv_obj_t* weather_icon_sun_ = nullptr;
+    lv_obj_t* weather_icon_cloud_ = nullptr;
+    lv_obj_t* weather_icon_rain_ = nullptr;
+    lv_obj_t* weather_icon_snow_ = nullptr;
+    lv_obj_t* weather_icon_fog_ = nullptr;
+    lv_obj_t* weather_icon_bolt_ = nullptr;
+    lv_obj_t* weather_temp_label_ = nullptr;
+    lv_obj_t* weather_desc_label_ = nullptr;
+    lv_obj_t* weather_feels_label_ = nullptr;
+    lv_obj_t* weather_range_label_ = nullptr;
+    WeatherInfo weather_info_;
     int64_t last_telemetry_update_us_ = 0;
 
     // Top-bar volume button and the volume panel it toggles.
@@ -55,6 +75,11 @@ private:
     int64_t suppress_taps_until_us_ = 0;
 
     void CreateVolumeUi();
+    void CreateWeatherUi();
+    void ApplyThemeToWeatherUi();
+    void UpdateWeatherLabels();
+    void UpdateWeatherVisibility();
+    void ShowWeatherIcon(WeatherIcon icon, bool valid);
     void PositionBelowTopBar(lv_obj_t* label);
     void ApplyThemeToVolumeUi();
     void RefreshVolumeUi(int volume, bool force_slider);

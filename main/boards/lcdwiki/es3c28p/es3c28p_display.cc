@@ -73,6 +73,10 @@ void Es3c28pDisplay::SetupUI() {
         lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
     }
 
+    // Weather widget is created before the notification/status labels and the
+    // volume controls so those stay above it when they share screen space.
+    CreateWeatherUi();
+
     // Notifications such as "Connecting to <SSID>..." and "Connected to
     // <SSID>" used to be drawn by status_bar_ on top of the top-bar row,
     // overlapping the clock and status icons. Reparent the notification label
@@ -266,6 +270,260 @@ void Es3c28pDisplay::CreateVolumeUi() {
     RefreshVolumeUi(kDefaultVolume, true);
 }
 
+void Es3c28pDisplay::CreateWeatherUi() {
+    lv_obj_t* screen = lv_screen_active();
+
+    weather_box_ = lv_obj_create(screen);
+    lv_obj_set_size(weather_box_, 296, 92);
+    lv_obj_align(weather_box_, LV_ALIGN_TOP_MID, 0, 74);
+    lv_obj_set_style_radius(weather_box_, 12, 0);
+    lv_obj_set_style_bg_opa(weather_box_, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(weather_box_, 0, 0);
+    lv_obj_set_style_pad_all(weather_box_, 0, 0);
+    lv_obj_set_style_shadow_width(weather_box_, 0, 0);
+    lv_obj_remove_flag(weather_box_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(weather_box_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(weather_box_, LV_OBJ_FLAG_HIDDEN);
+
+    auto make_shape = [](lv_obj_t* parent, int x, int y, int w, int h, int radius,
+                         uint32_t color) -> lv_obj_t* {
+        lv_obj_t* obj = lv_obj_create(parent);
+        lv_obj_set_pos(obj, x, y);
+        lv_obj_set_size(obj, w, h);
+        lv_obj_set_style_radius(obj, radius, 0);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(obj, lv_color_hex(color), 0);
+        lv_obj_set_style_border_width(obj, 0, 0);
+        lv_obj_set_style_pad_all(obj, 0, 0);
+        lv_obj_set_style_shadow_width(obj, 0, 0);
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+        return obj;
+    };
+
+    weather_icon_ = make_shape(weather_box_, 8, 8, 46, 46, 0, 0xFFFFFF);
+    lv_obj_set_style_bg_opa(weather_icon_, LV_OPA_TRANSP, 0);
+
+    weather_icon_sun_ = make_shape(weather_icon_, 13, 10, 20, 20, 10, 0xFFB300);
+
+    weather_icon_cloud_ = make_shape(weather_icon_, 2, 6, 42, 26, 0, 0xFFFFFF);
+    lv_obj_set_style_bg_opa(weather_icon_cloud_, LV_OPA_TRANSP, 0);
+    make_shape(weather_icon_cloud_, 1, 12, 40, 14, 7, 0x90A4AE);
+    make_shape(weather_icon_cloud_, 8, 1, 16, 16, 8, 0x90A4AE);
+    make_shape(weather_icon_cloud_, 20, 0, 18, 18, 9, 0x90A4AE);
+
+    weather_icon_rain_ = make_shape(weather_icon_, 2, 32, 42, 10, 0, 0xFFFFFF);
+    lv_obj_set_style_bg_opa(weather_icon_rain_, LV_OPA_TRANSP, 0);
+    make_shape(weather_icon_rain_, 8, 0, 3, 8, 1, 0x42A5F5);
+    make_shape(weather_icon_rain_, 19, 0, 3, 8, 1, 0x42A5F5);
+    make_shape(weather_icon_rain_, 30, 0, 3, 8, 1, 0x42A5F5);
+
+    weather_icon_snow_ = make_shape(weather_icon_, 2, 32, 42, 10, 0, 0xFFFFFF);
+    lv_obj_set_style_bg_opa(weather_icon_snow_, LV_OPA_TRANSP, 0);
+    make_shape(weather_icon_snow_, 9, 1, 5, 5, 2, 0x4FC3F7);
+    make_shape(weather_icon_snow_, 20, 1, 5, 5, 2, 0x4FC3F7);
+    make_shape(weather_icon_snow_, 31, 1, 5, 5, 2, 0x4FC3F7);
+
+    weather_icon_fog_ = make_shape(weather_icon_, 2, 32, 42, 10, 0, 0xFFFFFF);
+    lv_obj_set_style_bg_opa(weather_icon_fog_, LV_OPA_TRANSP, 0);
+    make_shape(weather_icon_fog_, 4, 1, 26, 3, 1, 0x90A4AE);
+    make_shape(weather_icon_fog_, 12, 6, 22, 3, 1, 0x90A4AE);
+
+    weather_icon_bolt_ = lv_label_create(weather_icon_);
+    lv_label_set_text(weather_icon_bolt_, "!");
+    lv_obj_set_style_text_color(weather_icon_bolt_, lv_color_hex(0xFFB300), 0);
+    lv_obj_set_pos(weather_icon_bolt_, 28, 16);
+
+    weather_temp_label_ = lv_label_create(weather_box_);
+    lv_obj_set_pos(weather_temp_label_, 58, 10);
+    lv_label_set_text(weather_temp_label_, "--°C");
+
+    weather_desc_label_ = lv_label_create(weather_box_);
+    lv_obj_set_pos(weather_desc_label_, 124, 10);
+    lv_obj_set_width(weather_desc_label_, 162);
+    lv_label_set_long_mode(weather_desc_label_, LV_LABEL_LONG_DOT);
+    lv_label_set_text(weather_desc_label_, "loading...");
+
+    weather_feels_label_ = lv_label_create(weather_box_);
+    lv_obj_set_pos(weather_feels_label_, 14, 52);
+    lv_label_set_text(weather_feels_label_, "");
+
+    weather_range_label_ = lv_label_create(weather_box_);
+    lv_obj_set_pos(weather_range_label_, 112, 52);
+    lv_obj_set_width(weather_range_label_, 170);
+    lv_obj_set_style_text_align(weather_range_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_text(weather_range_label_, "");
+
+    ApplyThemeToWeatherUi();
+    UpdateWeatherLabels();
+}
+
+void Es3c28pDisplay::ApplyThemeToWeatherUi() {
+    auto* theme = static_cast<LvglTheme*>(current_theme_);
+    if (theme == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(this);
+    if (weather_box_ != nullptr) {
+        lv_obj_set_style_bg_color(weather_box_, theme->chat_background_color(), 0);
+    }
+}
+
+void Es3c28pDisplay::ShowWeatherIcon(WeatherIcon icon, bool valid) {
+    bool sun = false;
+    bool cloud = false;
+    bool rain = false;
+    bool snow = false;
+    bool fog = false;
+    bool bolt = false;
+
+    if (valid) {
+        switch (icon) {
+            case WeatherIcon::Clear:
+                sun = true;
+                break;
+            case WeatherIcon::PartlyCloudy:
+                sun = true;
+                cloud = true;
+                break;
+            case WeatherIcon::Cloudy:
+                cloud = true;
+                break;
+            case WeatherIcon::Fog:
+                cloud = true;
+                fog = true;
+                break;
+            case WeatherIcon::Rain:
+                cloud = true;
+                rain = true;
+                break;
+            case WeatherIcon::Snow:
+                cloud = true;
+                snow = true;
+                break;
+            case WeatherIcon::Thunder:
+                cloud = true;
+                bolt = true;
+                break;
+            default:
+                cloud = true;
+                break;
+        }
+    } else {
+        cloud = true;
+    }
+
+    auto show = [](lv_obj_t* obj, bool visible) {
+        if (obj == nullptr) {
+            return;
+        }
+        if (visible) {
+            lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        }
+    };
+    show(weather_icon_sun_, sun);
+    show(weather_icon_cloud_, cloud);
+    show(weather_icon_rain_, rain);
+    show(weather_icon_snow_, snow);
+    show(weather_icon_fog_, fog);
+    show(weather_icon_bolt_, bolt);
+
+    if (sun && weather_icon_sun_ != nullptr) {
+        if (icon == WeatherIcon::PartlyCloudy) {
+            lv_obj_set_pos(weather_icon_sun_, 22, 2);
+        } else {
+            lv_obj_set_pos(weather_icon_sun_, 13, 10);
+        }
+    }
+}
+
+void Es3c28pDisplay::UpdateWeatherLabels() {
+    DisplayLockGuard lock(this);
+    if (weather_temp_label_ == nullptr || weather_desc_label_ == nullptr ||
+        weather_feels_label_ == nullptr || weather_range_label_ == nullptr) {
+        return;
+    }
+
+    char buffer[48];
+    if (weather_info_.valid) {
+        snprintf(buffer, sizeof(buffer), "%d°C", weather_info_.temperature_c);
+        lv_label_set_text(weather_temp_label_, buffer);
+        if (weather_info_.has_wind && weather_info_.has_wind_direction) {
+            snprintf(buffer, sizeof(buffer), "wind %.1f m/s %s", weather_info_.wind_ms,
+                     WeatherService::DirectionForDegrees(weather_info_.wind_direction_deg));
+            lv_label_set_text(weather_desc_label_, buffer);
+        } else if (weather_info_.has_wind) {
+            snprintf(buffer, sizeof(buffer), "wind %.1f m/s", weather_info_.wind_ms);
+            lv_label_set_text(weather_desc_label_, buffer);
+        } else {
+            lv_label_set_text(weather_desc_label_,
+                              WeatherService::DescriptionForCode(weather_info_.weather_code));
+        }
+        if (weather_info_.stale) {
+            lv_label_set_text(weather_feels_label_, "offline");
+        } else {
+            snprintf(buffer, sizeof(buffer), "feels %d°", weather_info_.apparent_c);
+            lv_label_set_text(weather_feels_label_, buffer);
+        }
+        snprintf(buffer, sizeof(buffer), "min %d° max %d°", weather_info_.min_c,
+                 weather_info_.max_c);
+        lv_label_set_text(weather_range_label_, buffer);
+        ShowWeatherIcon(WeatherService::IconForCode(weather_info_.weather_code), true);
+    } else {
+        lv_label_set_text(weather_temp_label_, "--°C");
+        lv_label_set_text(weather_desc_label_,
+                          weather_info_.stale ? "weather offline" : "loading...");
+        lv_label_set_text(weather_feels_label_, "");
+        lv_label_set_text(weather_range_label_, "");
+        ShowWeatherIcon(WeatherIcon::Unknown, false);
+    }
+}
+
+void Es3c28pDisplay::UpdateWeatherVisibility() {
+    if (weather_box_ == nullptr) {
+        return;
+    }
+
+    const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+    DisplayLockGuard lock(this);
+    const bool panel_open =
+        volume_panel_ != nullptr && !lv_obj_has_flag(volume_panel_, LV_OBJ_FLAG_HIDDEN);
+    const bool low_battery =
+        low_battery_popup_ != nullptr && !lv_obj_has_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+    const bool has_messages = content_ != nullptr && lv_obj_get_child_cnt(content_) > 0;
+    const bool should_show = idle && !panel_open && !low_battery && !has_messages;
+    const bool hidden = lv_obj_has_flag(weather_box_, LV_OBJ_FLAG_HIDDEN);
+    if (should_show && hidden) {
+        lv_obj_remove_flag(weather_box_, LV_OBJ_FLAG_HIDDEN);
+    } else if (!should_show && !hidden) {
+        lv_obj_add_flag(weather_box_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void Es3c28pDisplay::SetWeatherInfo(const WeatherInfo& info) {
+    DisplayLockGuard lock(this);
+    weather_info_ = info;
+    UpdateWeatherLabels();
+    UpdateWeatherVisibility();
+}
+
+void Es3c28pDisplay::SetChatMessage(const char* role, const char* content) {
+    LcdDisplay::SetChatMessage(role, content);
+    UpdateWeatherVisibility();
+}
+
+void Es3c28pDisplay::RemoveChatMessage(const char* role, const char* content) {
+    LcdDisplay::RemoveChatMessage(role, content);
+    UpdateWeatherVisibility();
+}
+
+void Es3c28pDisplay::ClearChatMessages() {
+    LcdDisplay::ClearChatMessages();
+    UpdateWeatherVisibility();
+}
+
 void Es3c28pDisplay::PositionBelowTopBar(lv_obj_t* label) {
     if (label == nullptr) {
         return;
@@ -292,6 +550,7 @@ void Es3c28pDisplay::SetStatus(const char* status) {
             }
         }
         LvglDisplay::SetStatus(status);
+        UpdateWeatherVisibility();
         return;
     }
 
@@ -309,6 +568,7 @@ void Es3c28pDisplay::SetStatus(const char* status) {
     lv_obj_remove_flag(status_message_label_, LV_OBJ_FLAG_HIDDEN);
     PositionBelowTopBar(status_message_label_);
     last_status_update_time_ = std::chrono::system_clock::now();
+    UpdateWeatherVisibility();
 }
 
 void Es3c28pDisplay::ShowNotification(const char* notification, int duration_ms) {
@@ -319,6 +579,7 @@ void Es3c28pDisplay::ShowNotification(const char* notification, int duration_ms)
         }
     }
     LvglDisplay::ShowNotification(notification, duration_ms);
+    UpdateWeatherVisibility();
 }
 
 void Es3c28pDisplay::ApplyThemeToVolumeUi() {
@@ -354,6 +615,7 @@ void Es3c28pDisplay::ApplyThemeToVolumeUi() {
 void Es3c28pDisplay::SetTheme(Theme* theme) {
     LcdDisplay::SetTheme(theme);
     ApplyThemeToVolumeUi();
+    ApplyThemeToWeatherUi();
     {
         DisplayLockGuard lock(this);
         PositionBelowTopBar(notification_label_);
@@ -449,6 +711,7 @@ void Es3c28pDisplay::SetVolumePanelVisible(bool visible) {
         }
     }
     ESP_LOGI(TAG, "Volume panel %s", visible ? "opened" : "closed");
+    UpdateWeatherVisibility();
 
     if (visible) {
         int volume = last_shown_volume_.load();
@@ -743,6 +1006,7 @@ void Es3c28pDisplay::UpdateStatusBar(bool update_all) {
     // Pick up volume changes made by voice/MCP tools, and keep the top-bar
     // volume button in sync with the mute state.
     SyncVolumeFromCodec();
+    UpdateWeatherVisibility();
 
     // If the backlight was changed externally (e.g. self.screen.set_brightness)
     // while our double-tap toggle considered it off, drop the stale off state.

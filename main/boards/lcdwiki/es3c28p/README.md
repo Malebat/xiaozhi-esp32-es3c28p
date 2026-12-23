@@ -108,6 +108,58 @@ Limitation: stock `AudioCodec::Start()` clamps a persisted volume of 0 to 10 at
 boot, so a mute state is not preserved across reboot (use the slider value,
 e.g. 1–100, or mute again after boot).
 
+## Saint Petersburg weather on the idle screen (Stage 4)
+
+`WeatherService` (`weather_service.h/.cc`) runs a dedicated FreeRTOS task
+(`weather`, 8192-byte stack, priority 2), so HTTP/TLS and JSON parsing never run
+on the LVGL, application or Wi-Fi event task:
+
+- Source: Open-Meteo, no API key, coordinates 59.9343 / 30.3351, timezone
+  `Europe/Moscow`, metric units (`wind_speed_unit=ms`); requests current
+  temperature, apparent temperature, WMO weather code, wind speed and
+  direction (`wind_speed_10m`, `wind_direction_10m`) and daily min/max
+  (`forecast_days=1`).
+- Parsing uses `cJSON`; WMO codes map to one of clear / partly cloudy /
+  cloudy / fog / rain / snow / thunder icon shapes drawn with small LVGL
+  objects. Wind speed is shown with an 8-point compass direction (e.g.
+  `wind 4.9 m/s SE`); the text description is used only as a fallback when
+  wind data is absent.
+- Timeline: initial fetch is triggered by the network `Connected` event (via
+  `WifiBoard::AddNetworkEventCallback`, registered in the board constructor
+  before `StartNetwork()`; `SetNetworkEventCallback` remains the primary
+  Application callback). The task waits for server time sync (HTTPS
+  certificate validation) if the clock is still at 1970, then refreshes every
+  15 minutes. HTTP timeout is 10 s; failures are retried with exponential delay
+  60 s -> 2 min -> 5 min (max). Disconnect marks cached data stale; reconnect
+  triggers an immediate refresh.
+- The last successful result is stored in NVS namespace `weather`
+  (`temp`, `feel`, `tmin`, `tmax`, `wind` in 0.1 m/s, `wdir`, `code`,
+  `updated`) and loaded at boot, so the idle widget shows the cache until the
+  first fresh fetch. With no cache, the widget shows `--°C` / `loading...`, or
+  `weather offline` after a failed fetch / disconnect; stale cached values
+  show `offline` in the details row.
+- `Es3c28pDisplay` adds a rounded card below the top bar (y=74, 296x92 px) with
+  condition icon, current temperature, wind speed/direction, feels-like and
+  daily min/max. It is visible only in `kDeviceStateIdle`, and is hidden in
+  listening / speaking / notifying / wifi_configuring / upgrading, when chat
+  bubbles are present (alerts/errors), when the volume panel is open and when
+  the low-battery popup is visible. `UpdateStatusBar()`, `SetStatus()`,
+  `ShowNotification()`, `SetChatMessage()`, `ClearChatMessages()` and the
+  volume-panel toggle refresh its visibility immediately; it never overlaps
+  the top bar (clock, Wi-Fi, CPU temperature, battery or volume button).
+- Verified on hardware (temporary diagnostic builds, then removed): first fetch
+  matched Open-Meteo (`3°C`, feels `-2°C`, code 3, min `2°` max `4°`; later
+  with wind: `wind 4.9 m/s SE (143°)` vs API 4.90 m/s / 143°); periodic refresh with a shortened 15 s
+  interval produced repeated updates; NVS cache was loaded on the next boot
+  (`valid=1 temp=3`); an invalid URL produced `HTTP 400` and retries after
+  10/20/30 s while telemetry and the rest of UI stayed responsive; simulated
+  disconnect/reconnect logged `Network disconnected, marking cached weather
+  stale` and refreshed after reconnect; weather task stack high-water was about
+  4.6-4.7 KB free of 8 KB and free SRAM stayed stable (~123-126 KB) across
+  updates. The final build restores the 15 min interval and 60 s retry.
+  Visual check of the widget layout on the idle screen and hiding during
+  dialogs is pending user confirmation.
+
 ## Startup update check and SD event log
 
 The startup request to `https://api.tenclass.net/xiaozhi/ota/` is kept: it

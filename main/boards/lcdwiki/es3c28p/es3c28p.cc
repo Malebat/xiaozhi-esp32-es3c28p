@@ -8,6 +8,7 @@
 #include "es3c28p_display.h"
 #include "es3c28p_led.h"
 #include "sd_card.h"
+#include "weather_service.h"
 #include "wifi_board.h"
 
 #include <driver/i2c_master.h>
@@ -71,8 +72,9 @@ class Es3c28pBoard : public WifiBoard {
 private:
     i2c_master_bus_handle_t codec_i2c_bus_ = nullptr;
     Button boot_button_;
-    LcdDisplay* display_ = nullptr;
+    Es3c28pDisplay* display_ = nullptr;
     SdCard sd_card_;
+    WeatherService weather_service_;
     AdcBatteryMonitor adc_battery_monitor_;
     temperature_sensor_handle_t temp_sensor_ = nullptr;
 
@@ -288,6 +290,24 @@ public:
 
         InitializeButtons();
         GetBacklight()->RestoreBrightness();
+
+        // Register before Application::StartNetwork() so the first Connected
+        // event triggers the initial weather fetch. Application later sets its
+        // own primary callback; WifiBoard keeps both.
+        AddNetworkEventCallback([this](NetworkEvent event, const std::string&) {
+            if (event == NetworkEvent::Connected) {
+                weather_service_.OnNetworkConnected();
+            } else if (event == NetworkEvent::Disconnected) {
+                weather_service_.OnNetworkDisconnected();
+            }
+        });
+        weather_service_.Start([this](const WeatherInfo& info) {
+            Application::GetInstance().Schedule([this, info]() {
+                if (display_ != nullptr) {
+                    display_->SetWeatherInfo(info);
+                }
+            });
+        });
     }
 
     virtual AudioCodec* GetAudioCodec() override {
