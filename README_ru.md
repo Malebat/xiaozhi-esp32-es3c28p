@@ -2,7 +2,7 @@
 [English](./README.md) | **Русский**
 <!-- README-I18N:END -->
 
-# LCDWiki ES3C28P
+# Ассистент на базе MCP для платы ES3C28P
 
 Плата ESP32-S3 (N16R8) с ILI9341V SPI LCD, ёмкостным сенсором FT6336G,
 аудиокодеком ES8311, светодиодом WS2812, АЦП батареи и microSD (SDMMC 4-bit).
